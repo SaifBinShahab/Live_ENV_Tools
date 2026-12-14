@@ -173,7 +173,7 @@ for p in "${disk_parts[@]}"; do
       else
         pass=""
         read -rsp "LUKS passphrase for $p: " pass; printf '\n'
-        printf '%s\n' "$pass" | run cryptsetup -d - luksOpen "$p" "$name"
+        printf '%s\n' "$pass" | run cryptsetup luksOpen "$p" "$name"
         unset pass
       fi
     fi
