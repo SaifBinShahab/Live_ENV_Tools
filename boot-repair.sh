@@ -1,24 +1,30 @@
 #!/usr/bin/env bash
-# Diagnose and repair GRUB2 boot configuration on a mounted target system.
-# Auto-detects the EFI System Partition and a separate /boot from the target
-# fstab, mounted state, or disk layout, mounts what is missing, and reinstalls
-# GRUB2 (plus its configuration) after explicit confirmation. On Fedora-family
-# UEFI systems it reinstalls the signed shim/grub2 packages instead of running
-# grub2-install, preserving Secure Boot. With --reinstall-boot it also
-# reinstalls kernel/initramfs packages and regenerates initramfs. Built for
-# live ISO sessions.
+# Run from a live ISO OUTSIDE the chroot: detect/mount target partitions
+# (skipping already-mounted ones), enter chroot automatically for repairs,
+# prune orphaned kernel versions, recursively clean stale /boot artifacts,
+# and fix initramfs, BLS/UKI, GRUB2/shim, and NVRAM entries.
 set -Eeuo pipefail
 IFS=$'\n\t'
 
 TARGET_ROOT="${TARGET_ROOT:-/mnt}"
-MODE=auto
-REINSTALL=0
-REINSTALL_BOOT=0
+KEYFILE=""
 ASSUME_YES=0
+AUTO_REPAIR=1
 DRY_RUN=0
+SKIP_DISCOVERY=0
+FORCE_REINSTALL=0
+ALLOW_FORCE_GRUB_INSTALL=0
+KEEP_KERNELS=2
 
+# GPT partition type GUIDs used for role detection.
 ESP_GUID=c12a7328-f81f-11d2-ba4b-00a0c93ec93b
-CHROOT_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ROOT_GUID=4f68bce3-e8cd-4db1-96e7-fbcaf984b709
+BOOT_GUID=bc13c2ff-59e6-4262-a352-b275fd6f7172
+HOME_GUID=933ac7e1-2eb4-4f13-b844-0e14e2aef915
+SWAP_GUID=0657fd6d-a4ab-43c4-84e5-0933c84b4f4f
+
+RESOLV_COPIED=0
+RESOLV_BACKUP=""
 
 log()  { printf '[*] %s\n' "$*"; }
 warn() { printf '[!] %s\n' "$*" >&2; }
@@ -28,48 +34,61 @@ usage() {
   cat <<EOF
 Usage: $0 [options]
 
-Inspect the GRUB2 setup of a mounted target system, auto-detect its EFI System
-Partition and /boot partition, and optionally reinstall GRUB2.
+Run from a live ISO outside the target chroot. Mounts missing partitions,
+prepares VFS/efivars/DNS, audits /boot & /boot/efi, prunes stale/old
+kernels, cleans /boot recursively, and executes chrooted repairs.
 
 Options:
-  --reinstall          Reinstall GRUB2 and regenerate grub.cfg (asks first);
-                       Fedora UEFI uses signed package reinstall, not grub2-install
-  --reinstall-boot     Reinstall installed kernel/initramfs packages and
-                       regenerate initramfs (alias: --reinstall-kernels)
-  -t, --target DIR     Target root mount point (default: $TARGET_ROOT)
-  --mode MODE          Boot mode: auto, efi, or bios (default: $MODE)
-  -y, --yes            Assume yes for confirmation prompts
-  -n, --dry-run        Print actions instead of running them
-  -h, --help           Show this help
-
-If DIR is not mounted, the script runs mount-system-disk.sh (when available)
-to detect and mount the target system first.
+  -t, --target DIR          Mount target (default: $TARGET_ROOT)
+  -k, --keyfile FILE        LUKS keyfile (otherwise passphrase is prompted)
+  -s, --skip-mount          Skip disk/LUKS/LVM discovery (still checks VFS/efivars)
+  -r, --force-reinstall     Force full reinstall/upgrade of grub/shim/kernels
+  -K, --keep-kernels N      Keep N newest installed kernels when pruning (default: $KEEP_KERNELS)
+      --force-grub-install  Allow grub2-install --force on Fedora/RHEL (Secure Boot OFF)
+      --prompt-each         Prompt before every individual chroot repair step
+  -y, --yes                 Assume yes for all confirmation prompts
+  -n, --dry-run             Print commands without executing state changes
+  -h, --help                Show this help
 EOF
 }
 
 while (($#)); do
   case $1 in
-    --reinstall)        REINSTALL=1; shift ;;
-    --reinstall-boot|--reinstall-kernels) REINSTALL_BOOT=1; shift ;;
-    -t|--target)        [[ $# -ge 2 ]] || die "$1 needs an argument"; TARGET_ROOT=$2; shift 2 ;;
-    --mode)       [[ $# -ge 2 ]] || die "$1 needs an argument"; MODE=$2; shift 2 ;;
-    -y|--yes)     ASSUME_YES=1; shift ;;
-    -n|--dry-run) DRY_RUN=1; shift ;;
-    -h|--help)    usage; exit 0 ;;
-    *)            die "Unknown option: $1 (try --help)" ;;
+    -t|--target)               [[ $# -ge 2 ]] || die "$1 needs an argument"; TARGET_ROOT=$2; shift 2 ;;
+    -k|--keyfile)              [[ $# -ge 2 ]] || die "$1 needs an argument"; KEYFILE=$2; shift 2 ;;
+    -s|--skip-mount)           SKIP_DISCOVERY=1; shift ;;
+    -r|--force-reinstall)      FORCE_REINSTALL=1; shift ;;
+    -K|--keep-kernels)         [[ $# -ge 2 && $2 =~ ^[1-9][0-9]*$ ]] || die "$1 needs a positive integer"; KEEP_KERNELS=$2; shift 2 ;;
+    --force-grub-install)      ALLOW_FORCE_GRUB_INSTALL=1; shift ;;
+    --prompt-each)             AUTO_REPAIR=0; shift ;;
+    -y|--yes)                  ASSUME_YES=1; shift ;;
+    -n|--dry-run)              DRY_RUN=1; shift ;;
+    -h|--help)                 usage; exit 0 ;;
+    *)                         die "Unknown option: $1 (try --help)" ;;
   esac
 done
 
-case $MODE in
-  auto|efi|bios) ;;
-  *) die "Invalid mode '$MODE' (use auto, efi, or bios)." ;;
-esac
+cleanup_chroot_dns() {
+  if ((RESOLV_COPIED)) && ! ((DRY_RUN)); then
+    rm -f "$TARGET_ROOT/etc/resolv.conf" 2>/dev/null || true
+    if [[ -n $RESOLV_BACKUP && -e $RESOLV_BACKUP ]]; then
+      mv -f "$RESOLV_BACKUP" "$TARGET_ROOT/etc/resolv.conf" 2>/dev/null || true
+    fi
+    RESOLV_COPIED=0
+  fi
+}
+trap cleanup_chroot_dns EXIT
 
 confirm() {
   ((ASSUME_YES)) && return 0
-  local ans
-  IFS=$' \t\n' read -r -p "$1 [y/N] " ans || return 1
+  local ans=""
+  read -r -p "$1 [y/N] " ans || return 1
   [[ ${ans,,} == y || ${ans,,} == yes ]]
+}
+
+confirm_repair() {
+  ((ASSUME_YES || AUTO_REPAIR)) && return 0
+  confirm "$1"
 }
 
 run() {
@@ -80,1125 +99,864 @@ run() {
   fi
 }
 
+crun() {
+  local -a cmd=(
+    chroot "$TARGET_ROOT"
+    /usr/bin/env -i
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    HOME=/root
+    TERM="${TERM:-xterm-256color}"
+    "$@"
+  )
+  if ((DRY_RUN)); then
+    printf '[chroot-exec]'; printf ' %q' "${cmd[@]}"; printf '\n'
+  else
+    log "chroot -> $*"
+    "${cmd[@]}"
+  fi
+}
+
 require() { command -v "$1" >/dev/null 2>&1 || die "Required command '$1' not found."; }
+has_cmd() { command -v "$1" >/dev/null 2>&1; }
+target_has() {
+  local cmd=$1
+  [[ -x "$TARGET_ROOT/bin/sh" ]] || return 1
+  chroot "$TARGET_ROOT" /bin/sh -c 'command -v "$1" >/dev/null 2>&1' _ "$cmd"
+}
 
 if ((BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4))); then
-  die "Bash 4.4+ is required (empty arrays under 'set -u')."
+  die "Bash 4.4+ is required."
 fi
-((EUID == 0)) || die "Run as root (live ISO session)."
-for c in awk blkid chroot env findfs findmnt grep head lsblk mkdir mount sed tr umount; do
-  require "$c"
-done
+((EUID == 0)) || die "Run as root from the live ISO (outside chroot)."
 [[ $TARGET_ROOT == /* ]] || die "Target must be an absolute path."
-[[ $TARGET_ROOT != / ]] || die "Refusing to operate on the live system's own root (/)."
+TARGET_ROOT=${TARGET_ROOT%/}
+[[ -n $TARGET_ROOT ]] || TARGET_ROOT="/"
+[[ -z $KEYFILE || -e $KEYFILE ]] || die "Keyfile not found: $KEYFILE"
 
 # ---------------------------------------------------------------------------
-# Helpers
+# Mount-state helpers
 # ---------------------------------------------------------------------------
-declare -a MOUNTED_BY_US=()
-cleanup() {
-  local i m
-  for ((i=${#MOUNTED_BY_US[@]}-1; i>=0; i--)); do
-    m=${MOUNTED_BY_US[$i]}
-    if is_mountpoint "$m"; then
-      umount "$m" 2>/dev/null || umount -l "$m" 2>/dev/null || warn "Could not unmount $m"
+is_mounted_at() {
+  local dst=$1
+  if has_cmd findmnt; then
+    findmnt -rn -M "$dst" >/dev/null 2>&1
+  elif has_cmd mountpoint; then
+    mountpoint -q "$dst" 2>/dev/null
+  else
+    awk -v m="$dst" '$5 == m { found=1 } END { exit !found }' /proc/self/mountinfo
+  fi
+}
+
+current_mount_source() {
+  local dst=$1
+  has_cmd findmnt && findmnt -rn -o SOURCE -M "$dst" 2>/dev/null | head -n1 || true
+}
+
+declare -a M_SRC=() M_DST=() M_OPTS=() M_TYPE=()
+add_mount() { M_SRC+=("$1"); M_DST+=("$2"); M_OPTS+=("$3"); M_TYPE+=("$4"); }
+
+apply_mount_plan() {
+  local i dst src cur_src
+  for i in "${!M_SRC[@]}"; do
+    src=${M_SRC[$i]}
+    dst=${M_DST[$i]}
+
+    if [[ $src == "efivarfs" ]] && ! [[ -d "$TARGET_ROOT/sys/firmware/efi" ]]; then
+      warn "No /sys/firmware/efi in target; skipping efivarfs mount."
+      continue
     fi
+
+    if is_mounted_at "$dst"; then
+      cur_src=$(current_mount_source "$dst")
+      if [[ -n $cur_src && $cur_src != "$src" && $src != "proc" && $src != "sysfs" && $src != "devpts" && $src != "efivarfs" ]]; then
+        warn "Already mounted at $dst (source: $cur_src, planned: $src) — leaving as-is."
+      else
+        log "Already mounted: $dst (${cur_src:-active}) — skipping."
+      fi
+      continue
+    fi
+
+    run mkdir -p "$dst"
+    local -a args=(mount)
+    [[ -n ${M_TYPE[$i]} ]] && args+=(-t "${M_TYPE[$i]}")
+    [[ -n ${M_OPTS[$i]} ]] && args+=(-o "${M_OPTS[$i]}")
+    args+=("$src" "$dst")
+    run "${args[@]}" || warn "Failed mounting $src -> $dst"
   done
 }
-trap cleanup EXIT
 
-is_mountpoint() { findmnt -rn -M "$1" >/dev/null 2>&1; }
-mounted_source() { findmnt -no SOURCE -M "$1" 2>/dev/null | head -n1 || true; }
+# ---------------------------------------------------------------------------
+# Phase 1: Detect & mount target system (skipping already-mounted targets)
+# ---------------------------------------------------------------------------
+declare -A FSTYPE=() UUID=() LABEL=() PARTLABEL=() PARTTYPE=() PARTFLAGS=() MOUNTPOINT=()
+DISK=""
+ROOT_DEV=""
+ESP_DEV=""
+ESP_DISK=""
+ESP_PARTNUM=""
+PICK=""
+
 blk_field() { blkid -o value -s "$1" "$2" 2>/dev/null | head -n1 || true; }
 lsb_field() { lsblk -n -o "$1" "$2" 2>/dev/null | head -n1 | tr -d '[:space:]' || true; }
 
-resolve_spec() {
-  local spec=$1 dev=""
-  spec=${spec#\"}; spec=${spec%\"}
-  case $spec in
-    UUID=*|PARTUUID=*|LABEL=*|PARTLABEL=*)
-      dev=$(findfs "$spec" 2>/dev/null || true)
-      ;;
-    /dev/*)
-      [[ -e $spec ]] && dev=$spec
-      ;;
-  esac
-  printf '%s\n' "$dev"
+load_dev() {
+  local d=$1
+  FSTYPE[$d]=$(blk_field TYPE "$d")
+  UUID[$d]=$(blk_field UUID "$d")
+  LABEL[$d]=$(blk_field LABEL "$d")
+  PARTLABEL[$d]=$(blk_field PARTLABEL "$d")
+  PARTTYPE[$d]=$(lsb_field PARTTYPE "$d")
+  PARTFLAGS[$d]=$(lsb_field PARTFLAGS "$d")
+  MOUNTPOINT[$d]=$(lsb_field MOUNTPOINT "$d")
 }
 
-# Look up a mount point in the target's fstab; results go to FSTAB_* globals.
-FSTAB_SPEC=""; FSTAB_TYPE=""; FSTAB_OPTS=""
-fstab_lookup() {
-  local want=$1 spec mp fstype opts rest
-  FSTAB_SPEC=""; FSTAB_TYPE=""; FSTAB_OPTS=""
-  [[ -r $TARGET_ROOT/etc/fstab ]] || return 1
-  while IFS=$' \t' read -r spec mp fstype opts rest; do
-    [[ -z ${spec:-} || $spec == \#* ]] && continue
-    if [[ $mp == "$want" ]]; then
-      spec=${spec#\"}; spec=${spec%\"}
-      FSTAB_SPEC=$spec; FSTAB_TYPE=$fstype; FSTAB_OPTS=$opts
-      return 0
-    fi
-  done < "$TARGET_ROOT/etc/fstab"
-  return 1
-}
+get_disks() { lsblk -dn -o NAME,TYPE 2>/dev/null | awk '$2=="disk"{print "/dev/"$1}'; }
+get_parts() { lsblk -ln -o NAME,TYPE "$1" 2>/dev/null | awk '$2=="part"{print "/dev/"$1}'; }
 
-sanitize_opts() {
-  local opts=$1 o
-  local -a in=() out=()
-  IFS=',' read -r -a in <<< "$opts"
-  for o in "${in[@]}"; do
-    case $o in
-      x-systemd.*|nofail|noauto|defaults|auto) ;;
-      *) [[ -n $o ]] && out+=("$o") ;;
-    esac
-  done
-  local IFS=,
-  printf '%s\n' "${out[*]}"
-}
-
-find_target_cmd() {
-  local n rel
-  for n in "$@"; do
-    for rel in "/usr/sbin/$n" "/sbin/$n" "/usr/bin/$n" "/bin/$n"; do
-      if [[ -x "$TARGET_ROOT$rel" ]]; then
-        printf '%s\n' "$rel"
-        return 0
-      fi
-    done
-  done
-  return 1
-}
-
-parent_disks() {
-  lsblk -sno NAME,TYPE "$1" 2>/dev/null | awk '$2=="disk"{print "/dev/"$1}' || true
-}
-
-get_parts() {
-  lsblk -ln -o NAME,TYPE "$1" 2>/dev/null | awk '$2=="part"{print "/dev/"$1}' || true
-}
-
-get_disks() {
-  lsblk -dn -o NAME,TYPE 2>/dev/null | awk '$2=="disk"{print "/dev/"$1}' || true
-}
-
-# ---------------------------------------------------------------------------
-# Locate the mounted target system (auto-mounting it if needed)
-# ---------------------------------------------------------------------------
-SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-
-if ! is_mountpoint "$TARGET_ROOT"; then
-  if ((DRY_RUN)); then
-    die "Target root $TARGET_ROOT is not mounted; mount it first or omit --dry-run to auto-mount."
-  fi
-  MOUNT_TOOL="$SCRIPT_DIR/mount-system-disk.sh"
-  if [[ -x $MOUNT_TOOL ]]; then
-    log "Target root $TARGET_ROOT is not mounted; auto-mounting via mount-system-disk.sh..."
-    mount_args=(-t "$TARGET_ROOT")
-    ((ASSUME_YES)) && mount_args+=(-y)
-    "$MOUNT_TOOL" "${mount_args[@]}" || die "mount-system-disk.sh failed."
-  else
-    die "Target root $TARGET_ROOT is not mounted and mount-system-disk.sh was not found next to this script."
-  fi
-fi
-
-is_mountpoint "$TARGET_ROOT" || die "$TARGET_ROOT is still not a mountpoint."
-[[ -d $TARGET_ROOT/etc ]] || die "$TARGET_ROOT does not look like a Linux root (no /etc)."
-
-ROOT_SRC=$(mounted_source "$TARGET_ROOT")
-ROOT_SRC=${ROOT_SRC%%\[*}
-[[ -n $ROOT_SRC ]] || die "Could not determine the device mounted at $TARGET_ROOT."
-
-log "Target root: $TARGET_ROOT ($ROOT_SRC)"
-
-# Target distribution, used to pick the distro-appropriate GRUB2 install method.
-TARGET_ID=""; TARGET_ID_LIKE=""
-if [[ -r $TARGET_ROOT/etc/os-release ]]; then
-  TARGET_ID=$(awk -F= '$1=="ID"{gsub(/"/, "", $2); print $2; exit}' "$TARGET_ROOT/etc/os-release")
-  TARGET_ID_LIKE=$(awk -F= '$1=="ID_LIKE"{gsub(/"/, "", $2); print $2; exit}' "$TARGET_ROOT/etc/os-release")
-fi
-IS_FEDORA_FAMILY=0
-case " ${TARGET_ID} ${TARGET_ID_LIKE} " in
-  *" fedora "*|*" rhel "*|*" centos "*|*" rocky "*|*" almalinux "*)
-    IS_FEDORA_FAMILY=1
-    ;;
-esac
-IS_DEB_FAMILY=0
-case " ${TARGET_ID} ${TARGET_ID_LIKE} " in
-  *" debian "*|*" ubuntu "*|*" linuxmint "*|*" pop "*)
-    IS_DEB_FAMILY=1
-    ;;
-esac
-
-# ---------------------------------------------------------------------------
-# Detect a separate /boot partition
-# ---------------------------------------------------------------------------
-BOOT_DEV=""; BOOT_TYPE=""; BOOT_OPTS=""; BOOT_NEEDS_MOUNT=0
-if ! is_mountpoint "$TARGET_ROOT/boot" && fstab_lookup /boot; then
-  BOOT_SPEC=$FSTAB_SPEC; BOOT_TYPE=$FSTAB_TYPE; BOOT_OPTS=$FSTAB_OPTS
-  BOOT_DEV=$(resolve_spec "$BOOT_SPEC")
-  if [[ -b $BOOT_DEV ]]; then
-    BOOT_OPTS=$(sanitize_opts "$BOOT_OPTS")
-    BOOT_NEEDS_MOUNT=1
-  else
-    warn "fstab /boot entry ($BOOT_SPEC) could not be resolved; assuming /boot is on the root filesystem."
-    BOOT_DEV=""
-  fi
-fi
-
-# ---------------------------------------------------------------------------
-# Detect the EFI System Partition (mounted, fstab, then disk scan)
-# ---------------------------------------------------------------------------
-ESP_DEV=""; ESP_MP=""; ESP_TYPE=""; ESP_OPTS=""; ESP_NEEDS_MOUNT=0
-ESP_EXPECTED=0
-
-is_esp_partition() {
-  local dev=$1 pt fl ft
-  pt=$(lsb_field PARTTYPE "$dev"); pt=${pt,,}
-  fl=$(lsb_field PARTFLAGS "$dev"); fl=${fl,,}
-  ft=$(blk_field TYPE "$dev"); ft=${ft,,}
+is_esp() {
+  local d=$1 pt fl ft mp
+  pt=${PARTTYPE[$d]:-}; pt=${pt,,}
+  fl=${PARTFLAGS[$d]:-}; fl=${fl,,}
+  ft=${FSTYPE[$d]:-}; ft=${ft,,}
+  mp=${MOUNTPOINT[$d]:-}
   [[ $pt == "$ESP_GUID" ]] && return 0
   [[ $ft =~ ^(vfat|fat|fat16|fat32)$ && ( $fl == *esp* || $fl == *boot* ) ]] && return 0
+  [[ $mp == /boot/efi* ]] && return 0
   return 1
 }
 
-# 1) Already mounted under the target at the conventional locations.
-for mp in /boot/efi /efi; do
-  if is_mountpoint "$TARGET_ROOT$mp"; then
-    ESP_MP=$mp
-    ESP_DEV=$(mounted_source "$TARGET_ROOT$mp")
-    [[ -n $ESP_DEV ]] && break
-  fi
-done
+classify_role() {
+  local d=$1 ft lab pt
+  ft=${FSTYPE[$d]:-}; ft=${ft,,}
+  lab="${LABEL[$d]:-} ${PARTLABEL[$d]:-}"; lab=${lab,,}
+  pt=${PARTTYPE[$d]:-}; pt=${pt,,}
 
-# 2) Target fstab entry.
-if [[ -z $ESP_DEV ]]; then
-  for mp in /boot/efi /efi; do
-    if fstab_lookup "$mp"; then
-      ESP_EXPECTED=1
-      esp_spec=$FSTAB_SPEC
-      cand=$(resolve_spec "$esp_spec")
-      if [[ -b $cand ]]; then
-        ESP_DEV=$cand
-        ESP_MP=$mp
-        ESP_TYPE=$FSTAB_TYPE
-        ESP_OPTS=$(sanitize_opts "$FSTAB_OPTS")
-        break
-      else
-        warn "fstab $mp entry ($esp_spec) could not be resolved."
+  if is_esp "$d"; then printf 'efi'; return 0; fi
+  if [[ $lab == *root* || $lab == /* || $pt == "$ROOT_GUID" ]]; then printf 'root'; return 0; fi
+  if [[ $lab == *boot* || $pt == "$BOOT_GUID" ]]; then printf 'boot'; return 0; fi
+  if [[ $lab == *home* || $pt == "$HOME_GUID" ]]; then printf 'home'; return 0; fi
+  if [[ $ft == swap || $pt == "$SWAP_GUID" ]]; then printf 'swap'; return 0; fi
+  printf 'unknown'
+}
+
+pick_one() {
+  local what=$1; shift
+  local -a opts=("$@")
+  PICK=""
+  ((${#opts[@]})) || return 1
+  if ((${#opts[@]} == 1)); then PICK=${opts[0]}; return 0; fi
+  log "Multiple $what devices found:"
+  local choice
+  PS3="Select $what device number: "
+  select choice in "${opts[@]}"; do
+    [[ -n $choice ]] && { PICK=$choice; return 0; }
+  done
+  return 1
+}
+
+resolve_esp_disk_part() {
+  local dev=$1
+  ESP_DISK=""
+  ESP_PARTNUM=""
+  [[ -n $dev && -e $dev ]] || return 1
+
+  dev=$(readlink -f "$dev" 2>/dev/null || printf '%s' "$dev")
+
+  if has_cmd lsblk; then
+    local pk
+    pk=$(lsblk -no PKNAME "$dev" 2>/dev/null | head -n1 | tr -d '[:space:]' || true)
+    if [[ -n $pk ]]; then
+      ESP_DISK="/dev/$pk"
+      local base=${dev#/dev/}
+      if [[ $base =~ ([0-9]+)$ ]]; then
+        ESP_PARTNUM="${BASH_REMATCH[1]}"
+        return 0
       fi
     fi
-  done
-fi
+  fi
 
-# 3) Scan disks for an ESP, preferring the disk that holds the root device.
-if [[ -z $ESP_DEV ]]; then
-  declare -a root_disks=() esp_opts=()
-  mapfile -t root_disks < <(parent_disks "$ROOT_SRC")
-  for scope in root all; do
-    esp_opts=()
-    if [[ $scope == root ]]; then
-      [[ ${#root_disks[@]} -gt 0 ]] || continue
-      disks=("${root_disks[@]}")
-    else
-      mapfile -t disks < <(get_disks)
+  local base=${dev#/dev/}
+  if [[ $base =~ ^(nvme[0-9]+n[0-9]+|mmcblk[0-9]+|loop[0-9]+|md[0-9]+)p([0-9]+)$ ]]; then
+    ESP_DISK="/dev/${BASH_REMATCH[1]}"
+    ESP_PARTNUM="${BASH_REMATCH[2]}"
+    return 0
+  elif [[ $base =~ ^([a-z]+)([0-9]+)$ ]]; then
+    ESP_DISK="/dev/${BASH_REMATCH[1]}"
+    ESP_PARTNUM="${BASH_REMATCH[2]}"
+    return 0
+  fi
+  return 1
+}
+
+mount_target_system() {
+  for c in lsblk blkid mount mkdir; do require "$c"; done
+
+  log "Scanning block devices..."
+  mapfile -t all_disks < <(get_disks)
+  ((${#all_disks[@]})) || die "No block devices found."
+
+  declare -A DISK_HAS_ESP=()
+  for d in "${all_disks[@]}"; do
+    mapfile -t parts_tmp < <(get_parts "$d")
+    for p in "${parts_tmp[@]}"; do
+      load_dev "$p"
+      is_esp "$p" && DISK_HAS_ESP[$d]=1
+    done
+  done
+
+  declare -a disk_choices=()
+  for d in "${all_disks[@]}"; do
+    [[ -n ${DISK_HAS_ESP[$d]:-} ]] && disk_choices+=("$d")
+  done
+  if ((${#disk_choices[@]} == 0)); then
+    warn "No disk with an ESP found; falling back to all disks."
+    disk_choices=("${all_disks[@]}")
+  fi
+
+  if ((${#disk_choices[@]} == 1)); then
+    DISK=${disk_choices[0]}
+    log "Candidate system disk: $DISK"
+    if ! is_mounted_at "$TARGET_ROOT"; then
+      confirm "Use $DISK as the system disk?" || die "Aborted."
     fi
-    for disk in "${disks[@]}"; do
-      while IFS= read -r part; do
-        [[ -n $part ]] || continue
-        if is_esp_partition "$part"; then
-          dup=0
-          for seen in "${esp_opts[@]}"; do [[ $seen == "$part" ]] && dup=1; done
-          ((dup)) || esp_opts+=("$part")
+  else
+    PS3="Select disk number: "
+    select DISK in "${disk_choices[@]}"; do [[ -n $DISK ]] && break; done
+  fi
+
+  mapfile -t disk_parts < <(get_parts "$DISK")
+  ((${#disk_parts[@]})) || die "No partitions found on $DISK."
+
+  declare -a candidates=()
+  for p in "${disk_parts[@]}"; do
+    if [[ ${FSTYPE[$p]:-} == crypto_LUKS ]]; then
+      local uuid=${UUID[$p]:-}
+      local name="luks-${uuid//-/}"; name=${name:0:24}
+      [[ -n $name ]] || name=cryptroot
+      if [[ -e /dev/mapper/$name ]]; then
+        log "Already unlocked: /dev/mapper/$name"
+      else
+        confirm "Unlock LUKS partition $p?" || die "Aborted."
+        require cryptsetup
+        if [[ -n $KEYFILE ]]; then
+          run cryptsetup -d "$KEYFILE" luksOpen "$p" "$name"
+        else
+          local pass=""
+          read -rsp "LUKS passphrase for $p: " pass; printf '\n'
+          printf '%s\n' "$pass" | run cryptsetup luksOpen "$p" "$name"
+          unset pass
         fi
-      done < <(get_parts "$disk")
-    done
-    ((${#esp_opts[@]})) && break
+      fi
+      local dev="/dev/mapper/$name"
+      load_dev "$dev"
+      candidates+=("$dev")
+    else
+      candidates+=("$p")
+    fi
   done
 
-  if ((${#esp_opts[@]} == 1)); then
-    ESP_DEV=${esp_opts[0]}
-  elif ((${#esp_opts[@]} > 1)); then
-    log "Multiple EFI System Partitions found:"
-    PS3="Select ESP number: "
-    select pick in "${esp_opts[@]}"; do
-      [[ -n ${pick:-} ]] && { ESP_DEV=$pick; break; }
-    done
+  local need_lvm=0
+  for d in "${candidates[@]}"; do [[ ${FSTYPE[$d]:-} == LVM2_member ]] && need_lvm=1; done
+  if ((need_lvm)); then
+    require vgchange; require lvs
+    confirm "Activate LVM volume groups?" && run vgchange -ay
+    while IFS= read -r lv; do
+      lv=${lv//[[:space:]]/}
+      [[ -b $lv ]] || continue
+      load_dev "$lv"
+      candidates+=("$lv")
+    done < <(lvs --noheadings -o lv_path 2>/dev/null)
   fi
-  if [[ -n $ESP_DEV ]]; then
-    ESP_MP=/boot/efi
-    ESP_TYPE=$(blk_field TYPE "$ESP_DEV")
-  fi
-fi
 
-# Normalize ESP state once a device is known.
-if [[ -n $ESP_DEV ]]; then
-  ESP_EXPECTED=1
-  [[ -n $ESP_MP ]] || ESP_MP=/boot/efi
-  if ! is_mountpoint "$TARGET_ROOT$ESP_MP"; then
-    ESP_NEEDS_MOUNT=1
-    if [[ -z $ESP_TYPE ]]; then
-      ESP_TYPE=$(blk_field TYPE "$ESP_DEV")
-    fi
-    if [[ -z $ESP_OPTS ]]; then
-      ESP_OPTS=umask=0077
-    fi
-  fi
-fi
-
-# Decide whether the target boots via UEFI or legacy BIOS.
-if [[ $MODE == auto ]]; then
-  if [[ -n $ESP_DEV || $ESP_EXPECTED == 1 ]]; then
-    RESOLVED_MODE=efi
-  else
-    RESOLVED_MODE=bios
-  fi
-else
-  RESOLVED_MODE=$MODE
-fi
-
-# Fedora/RHEL UEFI systems must keep their signed shim/GRUB packages: running
-# grub2-install there replaces the signed loader and can break Secure Boot.
-FEDORA_UEFI=0
-if ((IS_FEDORA_FAMILY)) && [[ $RESOLVED_MODE == efi ]]; then
-  FEDORA_UEFI=1
-fi
-
-# Target architecture (matches the live ISO in normal use).
-case $(uname -m) in
-  x86_64|amd64) ARCH=x86_64 ;;
-  aarch64|arm64) ARCH=aarch64 ;;
-  i386|i686) ARCH=i386 ;;
-  armv7l) ARCH=arm ;;
-  *) ARCH=$(uname -m) ;;
-esac
-
-if [[ $RESOLVED_MODE == efi ]]; then
-  case $ARCH in
-    x86_64) GRUB_TARGET=x86_64-efi ;;
-    aarch64) GRUB_TARGET=arm64-efi ;;
-    i386) GRUB_TARGET=i386-efi ;;
-    arm) GRUB_TARGET=arm-efi ;;
-    *) GRUB_TARGET="$ARCH-efi" ;;
-  esac
-else
-  case $ARCH in
-    x86_64|i386) GRUB_TARGET=i386-pc ;;
-    *) die "Legacy BIOS boot is only supported on x86 targets (detected $ARCH)." ;;
-  esac
-fi
-
-# Disk holding the root/boot device, used for BIOS installs.
-ROOT_DISK=""
-if [[ $RESOLVED_MODE == bios ]]; then
-  DISK_SRC=$ROOT_SRC
-  if is_mountpoint "$TARGET_ROOT/boot"; then
-    DISK_SRC=$(mounted_source "$TARGET_ROOT/boot")
-    DISK_SRC=${DISK_SRC%%\[*}
-  elif [[ -n $BOOT_DEV ]]; then
-    DISK_SRC=$BOOT_DEV
-  fi
-  mapfile -t _rdisks < <(parent_disks "$DISK_SRC")
-  ROOT_DISK=${_rdisks[0]:-}
-  ((${#_rdisks[@]} > 1)) && warn "Multiple disks back $DISK_SRC; using $ROOT_DISK for GRUB."
-fi
-
-# GRUB and boot-file tools present inside the target.
-GRUB_INSTALL=""; GRUB2_MKCONFIG=""; UPDATE_CMD=""; DNF_CMD=""; APT_GET=""
-UPDATE_INITRAMFS=""; DRACUT_CMD=""; RPM_CMD=""
-if ! GRUB_INSTALL=$(find_target_cmd grub-install grub2-install); then
-  GRUB_INSTALL=""
-fi
-if ! GRUB2_MKCONFIG=$(find_target_cmd grub2-mkconfig); then
-  GRUB2_MKCONFIG=""
-fi
-if ! UPDATE_CMD=$(find_target_cmd update-grub); then
-  if ! UPDATE_CMD=$(find_target_cmd grub-mkconfig grub2-mkconfig); then
-    UPDATE_CMD=""
-  fi
-fi
-SKIP_GRUB_REINSTALL=0
-if ((FEDORA_UEFI)) && [[ -n $GRUB2_MKCONFIG ]]; then
-  SKIP_GRUB_REINSTALL=1
-fi
-if ((IS_FEDORA_FAMILY)); then
-  if ! DNF_CMD=$(find_target_cmd dnf dnf5); then
-    DNF_CMD=""
-  fi
-  if ! RPM_CMD=$(find_target_cmd rpm); then
-    RPM_CMD=""
-  fi
-fi
-if ((IS_DEB_FAMILY)); then
-  if ! APT_GET=$(find_target_cmd apt-get); then
-    APT_GET=""
-  fi
-  if ! UPDATE_INITRAMFS=$(find_target_cmd update-initramfs); then
-    UPDATE_INITRAMFS=""
-  fi
-fi
-if ((IS_DEB_FAMILY || IS_FEDORA_FAMILY)); then
-  if ! DRACUT_CMD=$(find_target_cmd dracut); then
-    DRACUT_CMD=""
-  fi
-fi
-
-# efibootmgr is used to check/recreate UEFI firmware boot entries. Prefer the
-# live environment's copy; otherwise use the target's copy inside the chroot
-# once pseudo-filesystems are mounted.
-EFIBOOTMGR=""; EFIBOOTMGR_IN_CHROOT=0
-if [[ $RESOLVED_MODE == efi ]]; then
-  if command -v efibootmgr >/dev/null 2>&1; then
-    EFIBOOTMGR=$(command -v efibootmgr)
-  elif EFIBOOTMGR=$(find_target_cmd efibootmgr); then
-    EFIBOOTMGR_IN_CHROOT=1
-  else
-    EFIBOOTMGR=""
-  fi
-fi
-
-# Versioned kernel/module packages installed in Debian/Ubuntu targets. Meta
-# packages (linux-image-amd64, linux-image-generic, ...) are tracked separately
-# as an upgrade fallback when old versioned packages are no longer in the repo.
-declare -a DEB_KERNEL_PKGS=() DEB_KERNEL_META_PKGS=()
-if ((IS_DEB_FAMILY)) && [[ -r $TARGET_ROOT/var/lib/dpkg/status ]]; then
-  while IFS=$'\t' read -r pkg_kind pkg_name; do
-    [[ -n ${pkg_name:-} ]] || continue
-    case $pkg_kind in
-      kernel) DEB_KERNEL_PKGS+=("$pkg_name") ;;
-      meta)   DEB_KERNEL_META_PKGS+=("$pkg_name") ;;
+  declare -a roots=() boots=() homes=() efis=() unknowns=()
+  for d in "${candidates[@]}"; do
+    case $(classify_role "$d") in
+      efi) efis+=("$d") ;;
+      root) roots+=("$d") ;;
+      boot) boots+=("$d") ;;
+      home) homes+=("$d") ;;
+      *) unknowns+=("$d") ;;
     esac
-  done < <(awk '
-    BEGIN { RS=""; FS="\n" }
-    {
-      pkg=""; st="";
-      for (i=1; i<=NF; i++) {
-        if ($i ~ /^Package: /) pkg=substr($i, 10);
-        else if ($i ~ /^Status: /) st=substr($i, 9);
-      }
-      if (st != "install ok installed") next;
-      if (pkg ~ /^linux-(image|modules-extra|modules)-([0-9]|unsigned-[0-9])/)
-        print "kernel\t" pkg;
-      else if (pkg ~ /^linux-image-/ && pkg !~ /^(linux-image-(unsigned-|signed-)?[0-9])/)
-        print "meta\t" pkg;
-    }' "$TARGET_ROOT/var/lib/dpkg/status")
-fi
-
-# Choose the grub.cfg path for direct grub-mkconfig invocations. Base this on
-# the target's config tool/distro rather than only on directories that happen
-# to exist now: a separate /boot mounted later can hide or replace them.
-case ${UPDATE_CMD##*/} in
-  grub2-mkconfig)            GRUB_CFG=/boot/grub2/grub.cfg ;;
-  grub-mkconfig|update-grub) GRUB_CFG=/boot/grub/grub.cfg ;;
-  *)
-    if ((IS_FEDORA_FAMILY)); then
-      GRUB_CFG=/boot/grub2/grub.cfg
-    elif ((IS_DEB_FAMILY)); then
-      GRUB_CFG=/boot/grub/grub.cfg
-    elif [[ -d $TARGET_ROOT/boot/grub2 && ! -d $TARGET_ROOT/boot/grub ]]; then
-      GRUB_CFG=/boot/grub2/grub.cfg
-    else
-      GRUB_CFG=/boot/grub/grub.cfg
-    fi
-    ;;
-esac
-GRUB_CFG_DIR=${GRUB_CFG%/*}
-if [[ -n $UPDATE_CMD ]]; then
-  if [[ ${UPDATE_CMD##*/} == update-grub ]]; then
-    UPDATE_ARGS=()
-  else
-    UPDATE_ARGS=(-o "$GRUB_CFG")
+  done
+  if ((${#roots[@]} == 0)); then
+    for d in "${unknowns[@]}"; do [[ ${FSTYPE[$d]:-} == btrfs ]] && roots+=("$d"); done
   fi
-else
-  UPDATE_ARGS=()
-fi
 
-default_bootloader_id() {
-  local id=""
-  if [[ -r $TARGET_ROOT/etc/os-release ]]; then
-    id=$(awk -F= '/^ID=/{gsub(/"/, "", $2); print $2; exit}' "$TARGET_ROOT/etc/os-release")
-  fi
-  case ${id,,} in
-    ubuntu|linuxmint) printf 'ubuntu\n' ;;
-    debian)           printf 'debian\n' ;;
-    fedora)           printf 'fedora\n' ;;
-    rhel|centos|rocky|almalinux) printf '%s\n' "$id" ;;
-    *)                printf 'GRUB\n' ;;
-  esac
-}
+  pick_one "root" "${roots[@]}" || die "No root partition found on $DISK."
+  ROOT_DEV=$PICK
 
-detect_bootloader_id() {
-  local esp_root=$1 d b
-  if [[ -d $esp_root/EFI ]]; then
-    for d in "$esp_root"/EFI/*; do
-      [[ -d $d ]] || continue
-      b=$(basename "$d")
-      [[ ${b,,} == boot ]] && continue
-      if [[ -n $(find "$d" -maxdepth 1 -type f \
-        \( -iname 'grub*.efi' -o -iname 'shim*.efi' \) -print -quit 2>/dev/null) ]]; then
-        printf '%s\n' "$b"
-        return 0
+  local root_opts="" root_sv=""
+  declare -a subvol_mounts=()
+  if [[ ${FSTYPE[$ROOT_DEV]:-} == btrfs ]] && ! ((DRY_RUN)); then
+    require btrfs
+    local tmp
+    tmp=$(mktemp -d /tmp/btrfs-inspect.XXXXXX)
+    if mount -o subvolid=5,ro "$ROOT_DEV" "$tmp" 2>/dev/null; then
+      local -a subvols=()
+      while IFS= read -r line; do
+        [[ $line == *" path "* ]] && subvols+=("${line##* path }")
+      done < <(btrfs subvolume list "$tmp" 2>/dev/null || true)
+      umount "$tmp" 2>/dev/null || true
+
+      local cand sv
+      for cand in '@' 'root' '@root' 'ROOT' 'rootfs'; do
+        for sv in "${subvols[@]}"; do [[ $sv == "$cand" ]] && { root_sv=$sv; break 2; }; done
+      done
+      [[ -n $root_sv ]] && root_opts="subvol=$root_sv"
+
+      if ((${#homes[@]} == 0)); then
+        for cand in '@home' 'home' '@/home' '@root/home' 'root/home'; do
+          for sv in "${subvols[@]}"; do
+            if [[ $sv == "$cand" && ( -z $root_sv || $sv != "$root_sv"/* ) ]]; then
+              subvol_mounts+=("$sv|home"); break 2
+            fi
+          done
+        done
       fi
-    done
-  fi
-  default_bootloader_id
-}
-
-# Find the preferred EFI loader on the ESP: shim first (Secure Boot), then
-# GRUB, then the removable-media fallback loader. Prints a path relative to the
-# ESP root, e.g. /EFI/fedora/shimx64.efi.
-detect_efi_loader_path() {
-  local esp_root=$1 id=${2:-$BOOTLOADER_ID} d b f pattern
-  local -a dirs=()
-  if [[ -n $id && -d $esp_root/EFI/$id ]]; then
-    dirs+=("$esp_root/EFI/$id")
-  fi
-  if [[ -d $esp_root/EFI ]]; then
-    for d in "$esp_root"/EFI/*; do
-      [[ -d $d ]] || continue
-      b=$(basename "$d")
-      [[ -n $id && $b == "$id" ]] && continue
-      [[ ${b,,} == boot ]] && continue
-      dirs+=("$d")
-    done
-  fi
-  for d in "$esp_root/EFI/BOOT" "$esp_root/EFI/boot"; do
-    [[ -d $d ]] || continue
-    dirs+=("$d")
-  done
-
-  for pattern in 'shim*.efi' 'grub*.efi' 'boot*.efi'; do
-    for d in "${dirs[@]}"; do
-      f=$(find "$d" -maxdepth 1 -type f -iname "$pattern" -print -quit 2>/dev/null || true)
-      if [[ -n $f ]]; then
-        printf '%s\n' "${f#"$esp_root"}"
-        return 0
+      if ((${#boots[@]} == 0)); then
+        for cand in '@boot' 'boot' '@/boot'; do
+          for sv in "${subvols[@]}"; do
+            [[ $sv == "$cand" ]] && { subvol_mounts+=("$sv|boot"); break 2; }
+          done
+        done
       fi
-    done
+    else
+      warn "Could not mount btrfs top-level subvolid=5 on $ROOT_DEV for inspection."
+    fi
+    rmdir "$tmp" 2>/dev/null || true
+  fi
+
+  M_SRC=(); M_DST=(); M_OPTS=(); M_TYPE=()
+  add_mount "$ROOT_DEV" "$TARGET_ROOT" "$root_opts" ""
+  if ((${#boots[@]})); then
+    pick_one "boot" "${boots[@]}" || die "No boot device selected."
+    add_mount "$PICK" "$TARGET_ROOT/boot" "" ""
+  fi
+  for entry in "${subvol_mounts[@]}"; do
+    [[ -n $entry ]] || continue
+    local sv=${entry%%|*} rel=${entry#*|}
+    [[ $sv != "$root_sv" ]] && add_mount "$ROOT_DEV" "$TARGET_ROOT/$rel" "subvol=$sv" ""
   done
-  return 1
-}
-
-# Convert /EFI/fedora/shimx64.efi to the backslash form efibootmgr expects.
-to_efi_loader_path() {
-  local p=${1#/}
-  printf '\\%s\n' "$(printf '%s' "$p" | sed 's|/|\\|g')"
-}
-
-target_boot_label() {
-  local label=""
-  if [[ -r $TARGET_ROOT/etc/os-release ]]; then
-    label=$(awk -F= '$1=="NAME"{gsub(/"/, "", $2); print $2; exit}' "$TARGET_ROOT/etc/os-release")
+  if ((${#homes[@]})); then
+    pick_one "home" "${homes[@]}" || die "No home device selected."
+    add_mount "$PICK" "$TARGET_ROOT/home" "" ""
   fi
-  [[ -n $label ]] || label=$BOOTLOADER_ID
-  printf '%s\n' "$label"
-}
-
-if [[ $RESOLVED_MODE == efi && -n $ESP_DEV ]]; then
-  if is_mountpoint "$TARGET_ROOT$ESP_MP"; then
-    BOOTLOADER_ID=$(detect_bootloader_id "$TARGET_ROOT$ESP_MP")
-  else
-    BOOTLOADER_ID=$(default_bootloader_id)
+  if ((${#efis[@]})); then
+    pick_one "EFI" "${efis[@]}" || die "No EFI device selected."
+    ESP_DEV=$PICK
+    add_mount "$ESP_DEV" "$TARGET_ROOT/boot/efi" "" ""
   fi
-else
-  BOOTLOADER_ID=GRUB
-fi
 
-PLANNED_EFI_LOADER=""
-if [[ $RESOLVED_MODE == efi && -n $ESP_DEV ]] && is_mountpoint "$TARGET_ROOT$ESP_MP"; then
-  PLANNED_EFI_LOADER=$(detect_efi_loader_path "$TARGET_ROOT$ESP_MP" || true)
-fi
-
-# ---------------------------------------------------------------------------
-# Diagnostics
-# ---------------------------------------------------------------------------
-esp_has_grub() {
-  local esp_root=$1
-  [[ -d $esp_root/EFI ]] || return 1
-  [[ -n $(find "$esp_root/EFI" -maxdepth 2 -type f \
-    \( -iname 'grub*.efi' -o -iname 'shim*.efi' \) -print -quit 2>/dev/null) ]]
-}
-
-declare -a ISSUES=() FATALS=()
-if [[ $RESOLVED_MODE == efi ]]; then
-  if [[ -z $ESP_DEV ]]; then
-    if [[ $ESP_EXPECTED == 1 ]]; then
-      FATALS+=("No EFI System Partition could be found, but the target's fstab expects one.")
+  local missing_mounts=0
+  printf '\nPlanned disk/partition mounts (already-mounted paths will be skipped):\n'
+  local i
+  for i in "${!M_SRC[@]}"; do
+    local status="MOUNT"
+    if is_mounted_at "${M_DST[$i]}"; then
+      status="SKIP (mounted)"
     else
-      FATALS+=("No EFI System Partition found.")
+      missing_mounts=1
     fi
-  else
-    esp_fs=$(blk_field TYPE "$ESP_DEV"); esp_fs=${esp_fs,,}
-    if [[ -n $esp_fs && $esp_fs != vfat ]]; then
-      ISSUES+=("ESP $ESP_DEV has filesystem '$esp_fs' (GRUB expects vfat/FAT).")
-    fi
-    if ((ESP_NEEDS_MOUNT)); then
-      ISSUES+=("ESP $ESP_DEV is not mounted under the target (will mount at $ESP_MP).")
-    elif ! esp_has_grub "$TARGET_ROOT$ESP_MP"; then
-      ISSUES+=("No GRUB EFI loader found on ESP $ESP_DEV.")
-    fi
-  fi
-
-  esp_fstab_ok=0
-  for mp in /boot/efi /efi; do
-    if fstab_lookup "$mp"; then
-      esp_fstab_ok=1
-      if [[ -n $ESP_DEV ]]; then
-        resolved=$(resolve_spec "$FSTAB_SPEC")
-        if [[ -z $resolved ]]; then
-          ISSUES+=("Target fstab entry for $mp ($FSTAB_SPEC) cannot be resolved.")
-        elif [[ $resolved != "$ESP_DEV" ]]; then
-          ISSUES+=("Target fstab $mp points to $resolved, but the selected ESP is $ESP_DEV.")
-        fi
-      fi
-      break
-    fi
+    printf '  %-16s %-22s -> %-40s %s %s\n' "$status" "${M_SRC[$i]}" "${M_DST[$i]}" \
+      "${M_TYPE[$i]:+-t ${M_TYPE[$i]}}" "${M_OPTS[$i]:+-o ${M_OPTS[$i]}}"
   done
-  if ((!esp_fstab_ok)) && [[ -n $ESP_DEV ]]; then
-    esp_uuid=$(blk_field UUID "$ESP_DEV")
-    ISSUES+=("Target /etc/fstab has no /boot/efi entry (suggest: UUID=${esp_uuid:-<uuid>} /boot/efi vfat umask=0077 0 2).")
-  fi
-else
-  if [[ -z $ROOT_DISK ]]; then
-    FATALS+=("Could not determine the disk holding /boot or root ($ROOT_SRC) for a BIOS install.")
-  fi
-fi
 
-if ((BOOT_NEEDS_MOUNT)); then
-  ISSUES+=("Separate /boot ($BOOT_DEV) is not mounted under the target (will mount at /boot).")
-fi
-if ((!BOOT_NEEDS_MOUNT)) && [[ -d $TARGET_ROOT/boot ]]; then
-  if [[ -z $(find "$TARGET_ROOT/boot" -maxdepth 1 -type f \
-    \( -name 'vmlinuz*' -o -name 'Image*' \) -print -quit 2>/dev/null) ]]; then
-    ISSUES+=("No kernel image (vmlinuz/Image) found in /boot (use --reinstall-boot to reinstall it).")
-  fi
-  if [[ -z $(find "$TARGET_ROOT/boot" -maxdepth 1 -type f \
-    \( -name 'initrd*' -o -name 'initramfs*' \) -print -quit 2>/dev/null) ]]; then
-    ISSUES+=("No initramfs/initrd image found in /boot (use --reinstall-boot to reinstall it).")
-  fi
-fi
-
-# Blocking prerequisites for the requested actions.
-if ((REINSTALL)); then
-  if ((FEDORA_UEFI)); then
-    if ((!SKIP_GRUB_REINSTALL)) && [[ -z $DNF_CMD ]]; then
-      FATALS+=("dnf (or dnf5) was not found inside $TARGET_ROOT for the Fedora UEFI signed bootloader reinstall.")
-    fi
-  elif [[ -z $GRUB_INSTALL ]]; then
-    FATALS+=("grub-install (or grub2-install) was not found inside $TARGET_ROOT.")
-  fi
-elif ((!REINSTALL_BOOT)); then
-  if ((FEDORA_UEFI)); then
-    if ((!SKIP_GRUB_REINSTALL)) && [[ -z $DNF_CMD ]]; then
-      FATALS+=("dnf (or dnf5) was not found inside $TARGET_ROOT for the Fedora UEFI signed bootloader reinstall.")
-    fi
-  elif [[ -z $GRUB_INSTALL ]]; then
-    FATALS+=("grub-install (or grub2-install) was not found inside $TARGET_ROOT.")
-  fi
-fi
-if ((REINSTALL_BOOT)); then
-  if ((IS_DEB_FAMILY)); then
-    if [[ -z $APT_GET ]]; then
-      FATALS+=("apt-get was not found inside $TARGET_ROOT for kernel/initramfs reinstall.")
-    fi
-    if [[ -z $UPDATE_INITRAMFS && -z $DRACUT_CMD ]]; then
-      FATALS+=("update-initramfs (or dracut) was not found inside $TARGET_ROOT.")
-    fi
-    if ((${#DEB_KERNEL_PKGS[@]} == 0)); then
-      FATALS+=("No installed versioned linux-image/linux-modules packages found in $TARGET_ROOT/var/lib/dpkg/status.")
-    fi
-  elif ((IS_FEDORA_FAMILY)); then
-    if [[ -z $DNF_CMD ]]; then
-      FATALS+=("dnf (or dnf5) was not found inside $TARGET_ROOT for kernel reinstall.")
-    fi
-    if [[ -z $RPM_CMD ]]; then
-      FATALS+=("rpm was not found inside $TARGET_ROOT for kernel package detection.")
-    fi
-    if [[ -z $DRACUT_CMD ]]; then
-      FATALS+=("dracut was not found inside $TARGET_ROOT for initramfs regeneration.")
-    fi
+  if ((missing_mounts)); then
+    confirm "Apply the missing disk/partition mounts above?" || die "Aborted."
+    apply_mount_plan
   else
-    FATALS+=("Kernel/initramfs reinstall is not supported on target distro '${TARGET_ID:-unknown}' (supported: Debian/Ubuntu and Fedora/RHEL families).")
+    log "All planned disk/partition mounts are already active under $TARGET_ROOT."
   fi
-fi
-if [[ -z $UPDATE_CMD ]]; then
-  ISSUES+=("No update-grub or grub-mkconfig found inside the target; grub.cfg cannot be regenerated.")
-fi
-if ((!BOOT_NEEDS_MOUNT)); then
-  if [[ ! -s $TARGET_ROOT/boot/grub/grub.cfg && ! -s $TARGET_ROOT/boot/grub2/grub.cfg ]]; then
-    ISSUES+=("GRUB configuration file not found or empty under /boot.")
-  fi
-  if [[ ! -d $TARGET_ROOT$GRUB_CFG_DIR ]]; then
-    ISSUES+=("GRUB configuration directory $GRUB_CFG_DIR is missing (will create it before regenerating grub.cfg).")
-  fi
-fi
-
-printf '\n== GRUB2 diagnostics ==\n'
-printf '  Target root : %s (%s)\n' "$TARGET_ROOT" "$ROOT_SRC"
-if [[ $RESOLVED_MODE == efi ]]; then
-  printf '  Boot mode   : UEFI (%s)\n' "$GRUB_TARGET"
-else
-  printf '  Boot mode   : BIOS (%s on %s)\n' "$GRUB_TARGET" "${ROOT_DISK:-unknown disk}"
-fi
-if [[ -n $ESP_DEV ]]; then
-  if ((ESP_NEEDS_MOUNT)); then
-    printf '  ESP         : %s (not mounted; will mount at %s)\n' "$ESP_DEV" "$ESP_MP"
-  else
-    printf '  ESP         : %s (mounted at %s)\n' "$ESP_DEV" "$ESP_MP"
-  fi
-fi
-if ((FEDORA_UEFI)); then
-  if ((SKIP_GRUB_REINSTALL)); then
-    printf '  install mode: Fedora UEFI - grub2-mkconfig present; regenerate config only\n'
-  else
-    printf '  install mode: Fedora UEFI signed packages (grub2-install skipped)\n'
-    if [[ -n $DNF_CMD ]]; then
-      printf '  package mgr : %s\n' "$DNF_CMD"
-    fi
-  fi
-elif [[ -n $GRUB_INSTALL ]]; then
-  printf '  grub-install: %s\n' "$GRUB_INSTALL"
-fi
-if [[ -n $UPDATE_CMD ]]; then
-  printf '  config tool : %s\n' "$UPDATE_CMD"
-fi
-if ((REINSTALL_BOOT)); then
-  if ((IS_DEB_FAMILY)); then
-    printf '  boot files  : %d kernel package(s) via %s, initramfs via %s\n' \
-      "${#DEB_KERNEL_PKGS[@]}" "${APT_GET:-none}" "${UPDATE_INITRAMFS:-${DRACUT_CMD:-none}}"
-  elif ((IS_FEDORA_FAMILY)); then
-    printf '  boot files  : kernel packages via %s, initramfs via %s\n' \
-      "${DNF_CMD:-none}" "${DRACUT_CMD:-none}"
-  fi
-fi
-
-if ((${#FATALS[@]})); then
-  printf '\nBlocking problems:\n'
-  for msg in "${FATALS[@]}"; do printf '  [x] %s\n' "$msg"; done
-fi
-if ((${#ISSUES[@]})); then
-  printf '\nIssues found:\n'
-  for msg in "${ISSUES[@]}"; do printf '  [!] %s\n' "$msg"; done
-elif ((${#FATALS[@]} == 0)); then
-  printf '\nNo common GRUB2 problems detected.\n'
-fi
-
-if ((!REINSTALL && !REINSTALL_BOOT)); then
-  if ((${#FATALS[@]})); then
-    printf '\nResolve the blocking problems above before running repairs.\n'
-    exit 1
-  fi
-  printf '\nRun "%s --reinstall" to reinstall GRUB2.\n' "$(basename "$0")"
-  printf 'Run "%s --reinstall-boot" to reinstall kernels/initramfs and regenerate grub.cfg.\n' "$(basename "$0")"
-  exit 0
-fi
-
-if ((${#FATALS[@]})); then
-  die "Blocking problems must be fixed before repairs can run."
-fi
-
-# ---------------------------------------------------------------------------
-# Build the reinstall plan
-# ---------------------------------------------------------------------------
-declare -a PM_SRC=() PM_DST=() PM_TYPE=() PM_OPTS=() PM_DESC=()
-add_plan_mount() {
-  PM_SRC+=("$1"); PM_DST+=("$2"); PM_TYPE+=("$3"); PM_OPTS+=("$4"); PM_DESC+=("$5")
 }
 
-if ((BOOT_NEEDS_MOUNT)); then
-  add_plan_mount "$BOOT_DEV" "$TARGET_ROOT/boot" "$BOOT_TYPE" "$BOOT_OPTS" "separate /boot from fstab"
-fi
-if [[ $RESOLVED_MODE == efi ]] && ((ESP_NEEDS_MOUNT)); then
-  add_plan_mount "$ESP_DEV" "$TARGET_ROOT$ESP_MP" "$ESP_TYPE" "$ESP_OPTS" "EFI System Partition"
-fi
-if ! is_mountpoint "$TARGET_ROOT/dev"; then
-  add_plan_mount /dev "$TARGET_ROOT/dev" "" bind "/dev bind mount"
-fi
-if ! is_mountpoint "$TARGET_ROOT/proc"; then
-  add_plan_mount proc "$TARGET_ROOT/proc" proc "" "proc pseudo-fs"
-fi
-if ! is_mountpoint "$TARGET_ROOT/sys"; then
-  add_plan_mount sysfs "$TARGET_ROOT/sys" sysfs "" "sysfs pseudo-fs"
-fi
-if ! is_mountpoint "$TARGET_ROOT/dev/pts"; then
-  add_plan_mount devpts "$TARGET_ROOT/dev/pts" devpts "" "devpts pseudo-fs"
-fi
-if ! is_mountpoint "$TARGET_ROOT/run"; then
-  add_plan_mount /run "$TARGET_ROOT/run" "" bind "/run bind mount"
-fi
+ensure_chroot_vfs() {
+  [[ -d /sys/firmware/efi ]] || warn "Live ISO is NOT booted in UEFI mode; efibootmgr may fail."
 
-NO_NVRAM=0
-if [[ $RESOLVED_MODE == efi ]]; then
-  if [[ -d /sys/firmware/efi/efivars ]]; then
-    if ! is_mountpoint "$TARGET_ROOT/sys/firmware/efi/efivars"; then
-      add_plan_mount efivarfs "$TARGET_ROOT/sys/firmware/efi/efivars" efivarfs "" "EFI variables"
-    fi
-  else
-    NO_NVRAM=1
+  if ! is_mounted_at "$TARGET_ROOT/dev"; then
+    run mkdir -p "$TARGET_ROOT/dev"
+    run mount --bind /dev "$TARGET_ROOT/dev"
   fi
-fi
-
-if [[ $RESOLVED_MODE == efi ]]; then
-  INSTALL_ARGS=(--target="$GRUB_TARGET" --efi-directory="$ESP_MP" --bootloader-id="$BOOTLOADER_ID" --recheck)
-  ((NO_NVRAM)) && INSTALL_ARGS+=(--no-nvram)
-else
-  INSTALL_ARGS=(--target="$GRUB_TARGET" --recheck "$ROOT_DISK")
-fi
-
-printf '\n== Reinstall plan ==\n'
-if ((${#PM_SRC[@]})); then
-  printf 'Mounts:\n'
-  for i in "${!PM_SRC[@]}"; do
-    printf '  - %s -> %s' "${PM_SRC[$i]}" "${PM_DST[$i]}"
-    [[ -n ${PM_TYPE[$i]} ]] && printf ' [-t %s]' "${PM_TYPE[$i]}"
-    [[ -n ${PM_OPTS[$i]} ]] && printf ' [-o %s]' "${PM_OPTS[$i]}"
-    printf ' (%s)\n' "${PM_DESC[$i]}"
-  done
-fi
-printf 'Ensure   : %s%s and any missing initramfs output directories\n' \
-  "$TARGET_ROOT" "$GRUB_CFG_DIR"
-if [[ $RESOLVED_MODE == efi ]]; then
-  if ((NO_NVRAM)); then
-    printf 'UEFI entry : skipped (efivarfs unavailable; booted without UEFI?)\n'
-  elif [[ -z $EFIBOOTMGR ]]; then
-    printf 'UEFI entry : skipped (efibootmgr not found)\n'
-  else
-    if [[ -n $PLANNED_EFI_LOADER ]]; then
-      efi_plan_loader=$(to_efi_loader_path "$PLANNED_EFI_LOADER")
-    else
-      efi_plan_loader="\\EFI\\${BOOTLOADER_ID}\\shim/grub*.efi"
-    fi
-    printf 'UEFI entry : ensure %s exists in firmware boot entries (create only if missing)\n' \
-      "$efi_plan_loader"
+  if ! is_mounted_at "$TARGET_ROOT/proc"; then
+    run mkdir -p "$TARGET_ROOT/proc"
+    run mount -t proc proc "$TARGET_ROOT/proc"
   fi
-fi
-printf 'Commands (inside chroot %s):\n' "$TARGET_ROOT"
-if ((REINSTALL)); then
-  if ((FEDORA_UEFI)); then
-    if ((SKIP_GRUB_REINSTALL)); then
-      printf '  (grub2-mkconfig is installed; skipping signed package reinstall, regenerating config only)\n'
-    else
-      printf '  '
-      printf '%q ' "$DNF_CMD" reinstall -y 'shim-*' 'grub2-efi-*' 'grub2-common'
-      printf '\n'
-      printf '  (signed bootloader packages; grub2-install intentionally skipped for Secure Boot)\n'
-      printf '  (falls back to dnf upgrade if reinstall reports package not found)\n'
-    fi
-  else
-    printf '  '
-    printf '%q ' "$GRUB_INSTALL" "${INSTALL_ARGS[@]}"
-    printf '\n'
+  if ! is_mounted_at "$TARGET_ROOT/sys"; then
+    run mkdir -p "$TARGET_ROOT/sys"
+    run mount -t sysfs sysfs "$TARGET_ROOT/sys"
   fi
-fi
-if ((REINSTALL_BOOT)); then
-  if ((IS_DEB_FAMILY)); then
-    printf '  '
-    printf '%q ' "$APT_GET" install --reinstall -y --no-install-recommends "${DEB_KERNEL_PKGS[@]}"
-    printf '\n'
-    printf '  (falls back to upgrading the kernel packages if reinstall reports package not found)\n'
-    if [[ -n $UPDATE_INITRAMFS ]]; then
-      printf '  '
-      printf '%q ' "$UPDATE_INITRAMFS" -c -k all
-      printf '\n'
-    else
-      printf '  '
-      printf '%q ' "$DRACUT_CMD" --force --regenerate-all
-      printf '\n'
-    fi
-  elif ((IS_FEDORA_FAMILY)); then
-    printf '  %s reinstall -y <installed kernel packages>\n' "$DNF_CMD"
-    printf '  (falls back to dnf upgrade if reinstall reports package not found)\n'
-    printf '  '
-    printf '%q ' "$DRACUT_CMD" --force --regenerate-all
-    printf '\n'
+  if ! is_mounted_at "$TARGET_ROOT/dev/pts"; then
+    run mkdir -p "$TARGET_ROOT/dev/pts"
+    run mount -t devpts devpts "$TARGET_ROOT/dev/pts"
   fi
-fi
-if [[ -n $UPDATE_CMD ]]; then
-  printf '  '
-  printf '%q ' "$UPDATE_CMD" "${UPDATE_ARGS[@]}"
-  printf '\n'
-else
-  printf '  (no configuration generator found; grub.cfg will not be regenerated)\n'
-fi
-printf '\n'
+  if ! is_mounted_at "$TARGET_ROOT/run"; then
+    run mkdir -p "$TARGET_ROOT/run"
+    run mount --bind /run "$TARGET_ROOT/run"
+  fi
 
-confirm "Apply this GRUB2 repair plan?" || die "Aborted."
+  # Mount efivars AFTER /sys so sysfs never shadows it.
+  if [[ -d /sys/firmware/efi/efivars ]] && ! is_mounted_at "$TARGET_ROOT/sys/firmware/efi/efivars"; then
+    run mkdir -p "$TARGET_ROOT/sys/firmware/efi/efivars"
+    run mount --bind /sys/firmware/efi/efivars "$TARGET_ROOT/sys/firmware/efi/efivars" || \
+      run mount -t efivarfs efivarfs "$TARGET_ROOT/sys/firmware/efi/efivars" || true
+  fi
+}
 
-# ---------------------------------------------------------------------------
-# Apply the plan
-# ---------------------------------------------------------------------------
-mount_one() {
-  local src=$1 dst=$2 type=$3 opts=$4
+prepare_chroot_dns() {
+  [[ -s /etc/resolv.conf ]] || return 0
   if ((DRY_RUN)); then
-    printf '[dry-run] mkdir -p %q\n' "$dst"
-    printf '[dry-run] mount'
-    [[ -n $type ]] && printf ' -t %q' "$type"
-    [[ -n $opts ]] && printf ' -o %q' "$opts"
-    printf ' %q %q\n' "$src" "$dst"
+    printf '[dry-run] copy /etc/resolv.conf -> %q/etc/resolv.conf\n' "$TARGET_ROOT"
     return 0
   fi
-  mkdir -p "$dst" || return 1
-  local -a args=(mount)
-  [[ -n $type ]] && args+=(-t "$type")
-  [[ -n $opts ]] && args+=(-o "$opts")
-  args+=("$src" "$dst")
-  "${args[@]}" || return 1
-  MOUNTED_BY_US+=("$dst")
+  if [[ -L "$TARGET_ROOT/etc/resolv.conf" || -f "$TARGET_ROOT/etc/resolv.conf" ]]; then
+    RESOLV_BACKUP=$(mktemp "/tmp/resolv.conf.bak.XXXXXX")
+    cp -L "$TARGET_ROOT/etc/resolv.conf" "$RESOLV_BACKUP" 2>/dev/null || true
+    rm -f "$TARGET_ROOT/etc/resolv.conf"
+  fi
+  cp -L /etc/resolv.conf "$TARGET_ROOT/etc/resolv.conf"
+  RESOLV_COPIED=1
 }
 
-# Recreate directories under /boot that package/tool reinstall expects. A
-# separate /boot mounted above may be missing them (e.g. after /boot was
-# recreated), causing dracut to fail writing its output, grub2-editenv to fail
-# resolving /boot/grub2, and grub2-mkconfig to fail creating grub.cfg.new.
-ensure_boot_layout() {
-  local mid="" root kver
-  run mkdir -p "$TARGET_ROOT/boot" "$TARGET_ROOT$GRUB_CFG_DIR"
-  if [[ $RESOLVED_MODE == efi && -n $ESP_MP ]]; then
-    run mkdir -p "$TARGET_ROOT$ESP_MP/EFI/Linux"
+# ---------------------------------------------------------------------------
+# Phase 2: Distro, bootloader & tooling detection
+# ---------------------------------------------------------------------------
+DISTRO_ID="unknown"
+DISTRO_FAMILY="unknown"
+PKG_MGR="none"
+IS_OSTREE=0
+BOOTLOADER="unknown"
+HAS_UKI=0
+
+detect_target_env() {
+  if [[ -r "$TARGET_ROOT/etc/os-release" ]]; then
+    # shellcheck disable=SC1090
+    DISTRO_ID=$(. "$TARGET_ROOT/etc/os-release" && printf '%s' "${ID:-unknown}")
+  fi
+  [[ -e "$TARGET_ROOT/ostree/repo" || -d "$TARGET_ROOT/sysroot/ostree" ]] && IS_OSTREE=1
+
+  case "$DISTRO_ID" in
+    fedora|rhel|centos|rocky|almalinux) DISTRO_FAMILY="rhel" ;;
+    arch|endeavouros|manjaro|garuda)      DISTRO_FAMILY="arch" ;;
+    debian|ubuntu|linuxmint|pop)          DISTRO_FAMILY="debian" ;;
+    *)                                    DISTRO_FAMILY="unknown" ;;
+  esac
+
+  if ((IS_OSTREE)) && target_has rpm-ostree; then
+    PKG_MGR="rpm-ostree"
+  elif target_has dnf; then
+    PKG_MGR="dnf"
+  elif target_has pacman; then
+    PKG_MGR="pacman"
+  elif target_has apt-get; then
+    PKG_MGR="apt"
   fi
 
-  if [[ -s $TARGET_ROOT/etc/machine-id ]]; then
-    IFS= read -r mid < "$TARGET_ROOT/etc/machine-id" || mid=""
-  fi
-  mid=${mid//[[:space:]]/}
-  [[ -n $mid && $mid != uninitialized ]] || mid=Default
-
-  local -a layout_roots=("$TARGET_ROOT/boot")
-  if [[ -n $ESP_MP && $ESP_MP != /boot ]]; then
-    layout_roots+=("$TARGET_ROOT$ESP_MP")
-  fi
-  if [[ $RESOLVED_MODE == efi && $ESP_MP != /efi && -d $TARGET_ROOT/efi ]]; then
-    layout_roots+=("$TARGET_ROOT/efi")
+  if target_has bootctl && [[ -d "$TARGET_ROOT/boot/efi/loader" || -d "$TARGET_ROOT/boot/loader/entries" ]] && ! [[ -f "$TARGET_ROOT/boot/grub2/grub.cfg" ]]; then
+    BOOTLOADER="systemd-boot"
+  elif target_has grub2-install || target_has grub2-mkconfig; then
+    BOOTLOADER="grub2"
+  elif target_has grub-install || target_has grub-mkconfig; then
+    BOOTLOADER="grub"
+  elif target_has bootctl; then
+    BOOTLOADER="systemd-boot"
   fi
 
-  for root in "${layout_roots[@]}"; do
-    [[ -d $root/loader/entries ]] || continue
-    run mkdir -p "$root/$mid"
-    for kver in "$TARGET_ROOT"/lib/modules/*; do
-      [[ -d $kver ]] || continue
-      run mkdir -p "$root/$mid/${kver##*/}"
+  if [[ -d "$TARGET_ROOT/boot/efi/EFI/Linux" ]] && compgen -G "$TARGET_ROOT/boot/efi/EFI/Linux/*.efi" >/dev/null; then
+    HAS_UKI=1
+  fi
+
+  log "Detected: distro=$DISTRO_ID family=$DISTRO_FAMILY ostree=$IS_OSTREE pkg=$PKG_MGR loader=$BOOTLOADER uki=$HAS_UKI"
+}
+
+# ---------------------------------------------------------------------------
+# Phase 3: Audit /boot & /boot/efi and collect findings
+# ---------------------------------------------------------------------------
+declare -a FINDINGS=()
+declare -a KERNEL_VERS=()
+declare -a KEEP_VERS=()
+declare -a STALE_VERS=()
+MISSING_INITRAMFS=0
+STRAY_MACHINE_INITRD=0
+MISSING_GRUB_CFG=0
+MISSING_EFI_BIN=0
+MISSING_BLS=0
+EFI_MOUNTED=0
+EFIVARS_READY=0
+
+collect_kernel_versions() {
+  KERNEL_VERS=()
+  KEEP_VERS=()
+  STALE_VERS=()
+
+  if [[ -d "$TARGET_ROOT/lib/modules" ]]; then
+    local -a raw_vers=()
+    local m
+    for m in "$TARGET_ROOT/lib/modules"/*; do
+      [[ -d "$m" && -f "$m/modules.dep" ]] && raw_vers+=("$(basename "$m")")
     done
+    if ((${#raw_vers[@]})); then
+      mapfile -t KERNEL_VERS < <(printf '%s\n' "${raw_vers[@]}" | sort -V -r)
+      local count=${#KERNEL_VERS[@]}
+      local keep_n=$KEEP_KERNELS
+      ((keep_n > count)) && keep_n=$count
+      KEEP_VERS=("${KERNEL_VERS[@]:0:keep_n}")
+      if ((count > keep_n)); then
+        STALE_VERS=("${KERNEL_VERS[@]:keep_n}")
+      fi
+    fi
+  fi
+}
+
+audit_boot() {
+  local boot_dir="$TARGET_ROOT/boot"
+  local efi_dir="$TARGET_ROOT/boot/efi"
+
+  [[ -d "$boot_dir" ]] || die "$boot_dir does not exist."
+  is_mounted_at "$efi_dir" && EFI_MOUNTED=1
+  [[ -d "$TARGET_ROOT/sys/firmware/efi/efivars" ]] && EFIVARS_READY=1
+
+  FINDINGS=()
+  MISSING_INITRAMFS=0
+  STRAY_MACHINE_INITRD=0
+  MISSING_GRUB_CFG=0
+  MISSING_EFI_BIN=0
+  MISSING_BLS=0
+
+  collect_kernel_versions
+
+  ((EFI_MOUNTED == 0)) && FINDINGS+=("ESP not mounted at /boot/efi")
+  ((EFIVARS_READY == 0)) && FINDINGS+=("efivarfs/efivars not accessible in chroot (NVRAM updates may fail)")
+  ((${#STALE_VERS[@]})) && FINDINGS+=("Found ${#STALE_VERS[@]} older kernel version(s) beyond keep=$KEEP_KERNELS: ${STALE_VERS[*]}")
+
+  local kv
+  for kv in "${KEEP_VERS[@]}"; do
+    if [[ ! -f "$boot_dir/vmlinuz-$kv" && ! -f "$TARGET_ROOT/lib/modules/$kv/vmlinuz" ]]; then
+      FINDINGS+=("Missing kernel image for $kv")
+    fi
+    if [[ ! -f "$boot_dir/initramfs-$kv.img" && ! -f "$boot_dir/initrd.img-$kv" ]]; then
+      MISSING_INITRAMFS=1
+      FINDINGS+=("Missing initramfs image for $kv")
+    fi
   done
-}
 
-efibootmgr_query() {
-  if ((EFIBOOTMGR_IN_CHROOT)); then
-    env PATH="$CHROOT_PATH" chroot "$TARGET_ROOT" "$EFIBOOTMGR" "$@" 2>/dev/null
-  else
-    "$EFIBOOTMGR" "$@" 2>/dev/null
-  fi
-}
-
-run_efibootmgr() {
-  if ((EFIBOOTMGR_IN_CHROOT)); then
-    run env PATH="$CHROOT_PATH" chroot "$TARGET_ROOT" "$EFIBOOTMGR" "$@"
-  else
-    run "$EFIBOOTMGR" "$@"
-  fi
-}
-
-# Make sure firmware has a UEFI boot manager entry pointing at the installed
-# shim/GRUB loader. Needed when the firmware boot entry was lost or never
-# created (e.g. Fedora UEFI where grub2-install is intentionally skipped).
-ensure_uefi_boot_entry() {
-  local esp_root loader_path loader_win label disk pk partnum entries
-  [[ $RESOLVED_MODE == efi ]] || return 0
-  if ((NO_NVRAM)); then
-    warn "Skipping UEFI boot entry update: efivarfs is unavailable (not booted in UEFI mode?)."
-    return 0
-  fi
-  if [[ -z $EFIBOOTMGR ]]; then
-    warn "efibootmgr not found; skipping UEFI boot entry check/creation."
-    return 0
-  fi
-  if [[ -z $ESP_DEV || -z $ESP_MP ]]; then
-    warn "No EFI System Partition available; skipping UEFI boot entry creation."
-    return 0
+  if find "$boot_dir" -maxdepth 2 -regextype posix-extended -regex '.*/boot/[0-9a-f]{32}' 2>/dev/null | grep -q .; then
+    STRAY_MACHINE_INITRD=1
+    FINDINGS+=("Found stray <machine-id> directories under /boot")
   fi
 
-  esp_root="$TARGET_ROOT$ESP_MP"
-  if ! loader_path=$(detect_efi_loader_path "$esp_root"); then
-    warn "No EFI loader (shim/grub) found on $ESP_MP; skipping UEFI boot entry creation."
-    return 0
-  fi
-  loader_win=$(to_efi_loader_path "$loader_path")
-
-  entries=$(efibootmgr_query -v || true)
-  if [[ -n $entries ]] && printf '%s\n' "$entries" | grep -qiF "File($loader_win)"; then
-    log "UEFI boot entry for $loader_win already exists."
-    return 0
+  if [[ "$BOOTLOADER" == "grub2" ]]; then
+    [[ -f "$boot_dir/grub2/grub.cfg" ]] || { MISSING_GRUB_CFG=1; FINDINGS+=("Missing /boot/grub2/grub.cfg"); }
+    [[ -f "$efi_dir/EFI/fedora/shimx64.efi" || -f "$efi_dir/EFI/fedora/grubx64.efi" ]] || {
+      MISSING_EFI_BIN=1; FINDINGS+=("Missing Fedora EFI binaries under /boot/efi/EFI/fedora");
+    }
+  elif [[ "$BOOTLOADER" == "grub" ]]; then
+    [[ -f "$boot_dir/grub/grub.cfg" ]] || { MISSING_GRUB_CFG=1; FINDINGS+=("Missing /boot/grub/grub.cfg"); }
   fi
 
-  pk=$(lsblk -no PKNAME "$ESP_DEV" 2>/dev/null | head -n1 | tr -d '[:space:]' || true)
-  partnum=$(lsblk -no PARTN "$ESP_DEV" 2>/dev/null | head -n1 | tr -d '[:space:]' || true)
-  if [[ -z $pk || -z $partnum ]]; then
-    warn "Could not determine disk/partition number for ESP $ESP_DEV; skipping UEFI boot entry creation."
-    return 0
-  fi
-  disk=/dev/$pk
-  label=$(target_boot_label)
-
-  log "Creating UEFI boot entry '$label' -> $loader_win ($disk partition $partnum)..."
-  run_efibootmgr --create --disk "$disk" --part "$partnum" \
-    --label "$label" --loader "$loader_win" \
-    || die "Failed to create UEFI boot entry with efibootmgr."
-}
-
-for i in "${!PM_SRC[@]}"; do
-  if [[ ${PM_TYPE[$i]} == efivarfs ]]; then
-    if ! mount_one "${PM_SRC[$i]}" "${PM_DST[$i]}" "${PM_TYPE[$i]}" "${PM_OPTS[$i]}"; then
-      warn "Could not mount efivarfs in the target; continuing with --no-nvram."
-      NO_NVRAM=1
+  if [[ "$DISTRO_FAMILY" == "rhel" ]] && ! ((IS_OSTREE)); then
+    if ! compgen -G "$boot_dir/loader/entries/*.conf" >/dev/null; then
+      MISSING_BLS=1
+      FINDINGS+=("No BLS boot entries found in /boot/loader/entries/")
     fi
-  else
-    mount_one "${PM_SRC[$i]}" "${PM_DST[$i]}" "${PM_TYPE[$i]}" "${PM_OPTS[$i]}" \
-      || die "Failed to mount ${PM_SRC[$i]} at ${PM_DST[$i]}."
   fi
-done
 
-ensure_boot_layout
+  ((FORCE_REINSTALL)) && FINDINGS+=("Forced full reinstall requested (--force-reinstall)")
 
-if [[ $RESOLVED_MODE == efi && -n $ESP_DEV ]] && is_mountpoint "$TARGET_ROOT$ESP_MP"; then
-  BOOTLOADER_ID=$(detect_bootloader_id "$TARGET_ROOT$ESP_MP")
-fi
-
-if ((REINSTALL)); then
-  if [[ $RESOLVED_MODE == efi ]]; then
-    INSTALL_ARGS=(--target="$GRUB_TARGET" --efi-directory="$ESP_MP" --bootloader-id="$BOOTLOADER_ID" --recheck)
-    ((NO_NVRAM)) && INSTALL_ARGS+=(--no-nvram)
+  printf '\n=== Boot Audit Findings ===\n'
+  if ((${#FINDINGS[@]} == 0)); then
+    log "No critical /boot or EFI issues detected."
   else
-    INSTALL_ARGS=(--target="$GRUB_TARGET" --recheck "$ROOT_DISK")
+    local f
+    for f in "${FINDINGS[@]}"; do printf '  - %s\n' "$f"; done
   fi
-fi
+  printf '\n'
+}
 
-if ((REINSTALL)); then
-  if ((FEDORA_UEFI)); then
-    if ((SKIP_GRUB_REINSTALL)); then
-      log "grub2-mkconfig is installed; skipping signed bootloader package reinstall and regenerating config only."
-    else
-      log "Reinstalling signed Fedora bootloader packages (grub2-install skipped for Secure Boot)..."
-      if ! run env PATH="$CHROOT_PATH" chroot "$TARGET_ROOT" "$DNF_CMD" \
-        reinstall -y 'shim-*' 'grub2-efi-*' 'grub2-common'; then
-        if ((DRY_RUN)); then
-          die "Unexpected failure in dry-run dnf reinstall."
-        fi
-        warn "dnf reinstall failed (packages may not be available); trying dnf upgrade instead."
-        run env PATH="$CHROOT_PATH" chroot "$TARGET_ROOT" "$DNF_CMD" \
-          upgrade -y 'shim-*' 'grub2-efi-*' 'grub2-common' \
-          || die "dnf reinstall/upgrade of shim-*/grub2-efi-* packages failed."
-      fi
-      # Package reinstall may restore a previously missing grub2-mkconfig.
-      if [[ -z $UPDATE_CMD ]]; then
-        if ! UPDATE_CMD=$(find_target_cmd update-grub); then
-          if ! UPDATE_CMD=$(find_target_cmd grub-mkconfig grub2-mkconfig); then
-            UPDATE_CMD=""
+# ---------------------------------------------------------------------------
+# Phase 4: Backup, prune old versions, recursive /boot cleanup & repairs
+# ---------------------------------------------------------------------------
+backup_boot_efi() {
+  local stamp="/root/boot-repair-backup-$(date +%Y%m%d-%H%M%S)"
+  confirm_repair "Back up /boot/grub2, /boot/loader, and /boot/efi/EFI to $stamp before modifying?" || return 0
+  run mkdir -p "$stamp"
+  [[ -d "$TARGET_ROOT/boot/grub2" ]] && run cp -a "$TARGET_ROOT/boot/grub2" "$stamp/grub2" || true
+  [[ -d "$TARGET_ROOT/boot/loader" ]] && run cp -a "$TARGET_ROOT/boot/loader" "$stamp/loader" || true
+  [[ -d "$TARGET_ROOT/boot/efi/EFI" ]] && run cp -a "$TARGET_ROOT/boot/efi/EFI" "$stamp/EFI" || true
+  log "Backup saved at $stamp"
+}
+
+prune_old_kernels_and_cleanup_boot() {
+  local boot_dir="$TARGET_ROOT/boot"
+  [[ -d "$boot_dir" ]] || return 0
+
+  # 1. Remove older kernel packages automatically if beyond KEEP_KERNELS.
+  if ((${#STALE_VERS[@]})) && ! ((IS_OSTREE)); then
+    if confirm_repair "Remove old kernel versions (${STALE_VERS[*]}) automatically?"; then
+      case "$PKG_MGR" in
+        dnf)
+          local -a rm_pkgs=()
+          local kv
+          for kv in "${STALE_VERS[@]}"; do
+            rm_pkgs+=(
+              "kernel-core-$kv" "kernel-modules-$kv" "kernel-modules-core-$kv"
+              "kernel-modules-extra-$kv" "kernel-devel-$kv" "kernel-uki-virt-$kv"
+            )
+          done
+          crun dnf remove -y "${rm_pkgs[@]}" || true
+          ;;
+        pacman)
+          warn "Pacman does not keep multi-version kernel packages by default; skipping package removal."
+          ;;
+        apt)
+          local -a apt_pkgs=()
+          local kv
+          for kv in "${STALE_VERS[@]}"; do
+            apt_pkgs+=("linux-image-$kv" "linux-modules-$kv" "linux-modules-extra-$kv")
+          done
+          crun apt-get purge -y "${apt_pkgs[@]}" || true
+          ;;
+      esac
+    fi
+  fi
+
+  # 2. Recursively clean stale /boot artifacts while protecting active mounts & metadata.
+  if confirm_repair "Recursively remove stale /boot artifacts (old kernels, stray <machine-id> dirs, broken symlinks, orphaned BLS entries)?"; then
+    local -a active_vers=()
+    local -a keep_list=("${KEEP_VERS[@]}")
+    if ((${#keep_list[@]} == 0)); then
+      local v
+      for v in "$boot_dir"/vmlinuz-*; do
+        [[ -e "$v" ]] || continue
+        v=${v##*/vmlinuz-}
+        [[ $v == 0-rescue-* ]] && continue
+        keep_list+=("$v")
+      done
+    fi
+    active_vers=("${keep_list[@]}")
+
+    # Remove stray <machine-id> directories under /boot (not /boot/efi).
+    while IFS= read -r -d '' d; do
+      run rm -rf "$d"
+    done < <(find "$boot_dir" -maxdepth 1 -mindepth 1 -type d -regextype posix-extended -regex '.*/[0-9a-f]{32}' -print0 2>/dev/null || true)
+
+    # Remove broken symlinks recursively inside /boot (excluding /boot/efi).
+    while IFS= read -r -d '' p; do
+      run rm -f "$p"
+    done < <(find "$boot_dir" -path "$boot_dir/efi" -prune -o -xtype l -print0 2>/dev/null || true)
+
+    # Remove versioned kernel/initramfs/config/System.map/symvers files not in active_vers.
+    local -a all_boot_files=()
+    while IFS= read -r -d '' p; do
+      all_boot_files+=("$p")
+    done < <(find "$boot_dir" -path "$boot_dir/efi" -prune -o -path "$boot_dir/grub2" -prune -o -path "$boot_dir/grub" -prune -o -type f -print0 2>/dev/null || true)
+
+    local f base ver matched
+    for f in "${all_boot_files[@]}"; do
+      base=$(basename "$f")
+      [[ $base == *-0-rescue-* || $base == *0-rescue* ]] && continue
+      ver=""
+      case "$base" in
+        vmlinuz-*)        ver=${base#vmlinuz-} ;;
+        initramfs-*.img)  ver=${base#initramfs-}; ver=${ver%.img} ;;
+        initrd.img-*)     ver=${base#initrd.img-} ;;
+        config-*)         ver=${base#config-} ;;
+        System.map-*)     ver=${base#System.map-} ;;
+        symvers-*.xz)     ver=${base#symvers-}; ver=${ver%.xz} ;;
+        *.conf)
+          if [[ "$f" == "$boot_dir/loader/entries/"* ]]; then
+            ver=${base#*-}
+            ver=${ver%.conf}
           fi
-        fi
-        if [[ -n $UPDATE_CMD ]]; then
-          if [[ ${UPDATE_CMD##*/} == update-grub ]]; then
-            UPDATE_ARGS=()
-          else
-            UPDATE_ARGS=(-o "$GRUB_CFG")
+          ;;
+      esac
+      if [[ -n $ver ]]; then
+        matched=0
+        local av
+        for av in "${active_vers[@]}"; do
+          if [[ $ver == "$av" || $base == *"$av"* ]]; then
+            matched=1
+            break
           fi
+        done
+        if ((matched == 0)); then
+          run rm -f "$f"
         fi
       fi
-    fi
-  elif [[ $RESOLVED_MODE == efi ]]; then
-    log "Installing GRUB2 ($RESOLVED_MODE mode)..."
-    if ! run env PATH="$CHROOT_PATH" chroot "$TARGET_ROOT" "$GRUB_INSTALL" "${INSTALL_ARGS[@]}"; then
-      if ((DRY_RUN)); then
-        die "Unexpected failure in dry-run grub-install."
-      fi
-      if [[ " ${INSTALL_ARGS[*]} " != *" --no-nvram "* ]]; then
-        warn "grub-install failed; retrying without NVRAM update (--no-nvram)."
-        run env PATH="$CHROOT_PATH" chroot "$TARGET_ROOT" "$GRUB_INSTALL" "${INSTALL_ARGS[@]}" --no-nvram \
-          || die "grub-install failed."
-      else
-        die "grub-install failed."
-      fi
-    fi
-  else
-    log "Installing GRUB2 ($RESOLVED_MODE mode)..."
-    run env PATH="$CHROOT_PATH" chroot "$TARGET_ROOT" "$GRUB_INSTALL" "${INSTALL_ARGS[@]}" \
-      || die "grub-install failed."
+    done
+
+    # Remove empty leftover directories under /boot (excluding /boot/efi and /boot/grub2).
+    find "$boot_dir" -path "$boot_dir/efi" -prune -o -path "$boot_dir/grub2" -prune -o -path "$boot_dir/grub" -prune -o -mindepth 1 -type d -empty -delete 2>/dev/null || true
   fi
-fi
 
-if ((REINSTALL_BOOT)); then
-  if ((IS_DEB_FAMILY)); then
-    log "Reinstalling kernel packages: $(IFS=' '; printf '%s' "${DEB_KERNEL_PKGS[*]}")"
-    if ! run env PATH="$CHROOT_PATH" DEBIAN_FRONTEND=noninteractive chroot "$TARGET_ROOT" "$APT_GET" \
-      install --reinstall -y --no-install-recommends "${DEB_KERNEL_PKGS[@]}"; then
-      if ((DRY_RUN)); then
-        die "Unexpected failure in dry-run apt-get reinstall."
-      fi
-      warn "apt-get reinstall failed (package may not be available); trying upgrade instead."
-      if ((${#DEB_KERNEL_META_PKGS[@]})); then
-        log "Upgrading kernel meta packages: $(IFS=' '; printf '%s' "${DEB_KERNEL_META_PKGS[*]}")"
-        run env PATH="$CHROOT_PATH" DEBIAN_FRONTEND=noninteractive chroot "$TARGET_ROOT" "$APT_GET" \
-          install -y --no-install-recommends "${DEB_KERNEL_META_PKGS[@]}" \
-          || die "apt-get reinstall/upgrade of kernel packages failed."
-      else
-        run env PATH="$CHROOT_PATH" DEBIAN_FRONTEND=noninteractive chroot "$TARGET_ROOT" "$APT_GET" \
-          install --only-upgrade -y --no-install-recommends "${DEB_KERNEL_PKGS[@]}" \
-          || die "apt-get reinstall/upgrade of kernel packages failed."
-      fi
-    fi
-    if [[ -n $UPDATE_INITRAMFS ]]; then
-      log "Regenerating initramfs with update-initramfs..."
-      if ! run env PATH="$CHROOT_PATH" chroot "$TARGET_ROOT" "$UPDATE_INITRAMFS" -c -k all; then
-        if ((DRY_RUN)); then
-          die "Unexpected failure in dry-run update-initramfs."
-        fi
-        warn "update-initramfs -c -k all failed; retrying with -u -k all."
-        run env PATH="$CHROOT_PATH" chroot "$TARGET_ROOT" "$UPDATE_INITRAMFS" -u -k all \
-          || die "update-initramfs failed."
-      fi
-    else
-      log "Regenerating initramfs with dracut..."
-      run env PATH="$CHROOT_PATH" chroot "$TARGET_ROOT" "$DRACUT_CMD" --force --regenerate-all \
-        || die "dracut failed."
-    fi
-  elif ((IS_FEDORA_FAMILY)); then
-    if ((DRY_RUN)); then
-      log "Reinstalling installed kernel packages..."
-      printf '[dry-run] %q reinstall -y <installed kernel packages> (in chroot %s)\n' "$DNF_CMD" "$TARGET_ROOT"
-    else
-      declare -a fedora_kpgs=()
-      mapfile -t fedora_kpgs < <(env PATH="$CHROOT_PATH" chroot "$TARGET_ROOT" "$RPM_CMD" \
-        -qa --qf '%{NAME}\n' 2>/dev/null \
-        | awk '/^kernel-(core|modules-core|modules-extra|modules)$/ && !seen[$0]++')
-      if ((${#fedora_kpgs[@]} == 0)); then
-        die "No installed kernel-core/kernel-modules packages found inside $TARGET_ROOT."
-      fi
-      log "Reinstalling kernel packages: $(IFS=' '; printf '%s' "${fedora_kpgs[*]}")"
-      if ! run env PATH="$CHROOT_PATH" chroot "$TARGET_ROOT" "$DNF_CMD" reinstall -y "${fedora_kpgs[@]}"; then
-        if ((DRY_RUN)); then
-          die "Unexpected failure in dry-run dnf reinstall."
-        fi
-        warn "dnf reinstall failed (packages may not be available); trying dnf upgrade instead."
-        run env PATH="$CHROOT_PATH" chroot "$TARGET_ROOT" "$DNF_CMD" upgrade -y "${fedora_kpgs[@]}" \
-          || die "dnf reinstall/upgrade of kernel packages failed."
-      fi
-    fi
-    log "Regenerating initramfs with dracut..."
-    run env PATH="$CHROOT_PATH" chroot "$TARGET_ROOT" "$DRACUT_CMD" --force --regenerate-all \
-      || die "dracut failed."
+  collect_kernel_versions
+}
+
+pkg_reinstall_or_upgrade_dnf() {
+  local -a pkgs=("$@")
+  prepare_chroot_dns
+  if crun dnf reinstall -y "${pkgs[@]}"; then
+    return 0
   fi
-fi
+  warn "dnf reinstall failed; running dnf upgrade/distro-sync fallback inside chroot for: ${pkgs[*]}"
+  crun dnf upgrade -y "${pkgs[@]}" || crun dnf distro-sync -y "${pkgs[@]}"
+}
 
-if [[ -n $UPDATE_CMD ]]; then
-  log "Regenerating GRUB configuration..."
-  run env PATH="$CHROOT_PATH" chroot "$TARGET_ROOT" "$UPDATE_CMD" "${UPDATE_ARGS[@]}" \
-    || die "Failed to regenerate GRUB configuration."
+repair_packages_and_bootloader() {
+  if ((IS_OSTREE)); then
+    log "Ostree/atomic system detected."
+    if target_has bootupd && confirm_repair "Run 'bootupd update' inside chroot?"; then
+      crun bootupd update
+    fi
+    return 0
+  fi
+
+  case "$PKG_MGR" in
+    dnf)
+      local -a efi_pkgs=(
+        grub2-common grub2-efi-x64 grub2-efi-x64-modules
+        grub2-tools grub2-tools-minimal shim-x64 efibootmgr
+      )
+      if ((MISSING_EFI_BIN || FORCE_REINSTALL)); then
+        confirm_repair "Reinstall/upgrade grub2, shim, and efibootmgr inside chroot?" && \
+          pkg_reinstall_or_upgrade_dnf "${efi_pkgs[@]}"
+      fi
+      if ((FORCE_REINSTALL)); then
+        confirm_repair "Reinstall/upgrade kernel packages inside chroot?" && \
+          pkg_reinstall_or_upgrade_dnf kernel-core kernel-modules kernel-modules-extra
+      fi
+      ;;
+    pacman)
+      if ((MISSING_EFI_BIN || FORCE_REINSTALL)) && confirm_repair "Reinstall/upgrade grub and efibootmgr inside chroot?"; then
+        prepare_chroot_dns
+        crun pacman -Syu --noconfirm grub efibootmgr
+      fi
+      ;;
+    apt)
+      if ((MISSING_EFI_BIN || FORCE_REINSTALL)) && confirm_repair "Reinstall/upgrade grub-efi-amd64, shim-signed, efibootmgr inside chroot?"; then
+        prepare_chroot_dns
+        crun apt-get update && {
+          crun apt-get install --reinstall -y grub-efi-amd64 shim-signed efibootmgr ||
+            crun apt-get install --only-upgrade -y grub-efi-amd64 shim-signed efibootmgr
+        }
+      fi
+      ;;
+    *)
+      warn "No supported package manager detected inside chroot; skipping package reinstall."
+      ;;
+  esac
+
+  if [[ "$BOOTLOADER" == "grub2" ]]; then
+    if [[ "$DISTRO_ID" == "fedora" || "$DISTRO_FAMILY" == "rhel" ]]; then
+      log "Fedora/RHEL UEFI uses shim-x64 + grub2-efi-x64 packages; skipping grub2-install."
+      if ((ALLOW_FORCE_GRUB_INSTALL)) && target_has grub2-install; then
+        if confirm "DANGER: Run grub2-install --force inside chroot (ensure Secure Boot is OFF)?"; then
+          crun grub2-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=fedora --force
+        fi
+      fi
+    elif target_has grub2-install && ((MISSING_EFI_BIN || FORCE_REINSTALL)); then
+      confirm_repair "Run grub2-install inside chroot?" && \
+        crun grub2-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=fedora --recheck
+    fi
+  elif [[ "$BOOTLOADER" == "grub" ]] && target_has grub-install && ((MISSING_EFI_BIN || FORCE_REINSTALL)); then
+    confirm_repair "Run grub-install inside chroot?" && \
+      crun grub-install --target=x86_64-efi --efi-directory=/boot/efi --recheck
+  elif [[ "$BOOTLOADER" == "systemd-boot" ]] && target_has bootctl && ((MISSING_EFI_BIN || FORCE_REINSTALL)); then
+    confirm_repair "Run bootctl install inside chroot?" && crun bootctl install
+  fi
+}
+
+repair_initramfs_and_entries() {
+  if ((IS_OSTREE)); then
+    log "Skipping manual dracut/kernel-install on ostree system."
+    return 0
+  fi
+
+  if ((MISSING_INITRAMFS || FORCE_REINSTALL)) && target_has dracut; then
+    if confirm_repair "Regenerate initramfs images for kept kernels inside chroot?"; then
+      if ((${#KEEP_VERS[@]})); then
+        local kv
+        for kv in "${KEEP_VERS[@]}"; do
+          crun dracut --no-uefi --force "/boot/initramfs-$kv.img" "$kv" || \
+            crun dracut --force "/boot/initramfs-$kv.img" "$kv"
+        done
+      else
+        crun dracut --regenerate-all --force
+      fi
+    fi
+  elif ((MISSING_INITRAMFS)) && target_has mkinitcpio; then
+    confirm_repair "Regenerate initramfs inside chroot (mkinitcpio -P)?" && crun mkinitcpio -P
+  elif ((MISSING_INITRAMFS)) && target_has update-initramfs; then
+    confirm_repair "Regenerate initramfs inside chroot (update-initramfs -u -k all)?" && crun update-initramfs -u -k all
+  fi
+
+  if ((MISSING_BLS || FORCE_REINSTALL)) && target_has kernel-install && ((${#KEEP_VERS[@]})); then
+    if confirm_repair "Re-register BLS entries inside chroot via kernel-install?"; then
+      local kv
+      for kv in "${KEEP_VERS[@]}"; do
+        local vmlinuz="/boot/vmlinuz-$kv"
+        [[ -f "$TARGET_ROOT$vmlinuz" ]] || vmlinuz="/lib/modules/$kv/vmlinuz"
+        [[ -f "$TARGET_ROOT$vmlinuz" ]] && crun kernel-install add "$kv" "$vmlinuz" || true
+      done
+    fi
+  fi
+
+  if [[ "$BOOTLOADER" == "grub2" ]] && target_has grub2-mkconfig; then
+    if ((MISSING_GRUB_CFG || MISSING_INITRAMFS || MISSING_BLS || FORCE_REINSTALL)) && \
+       confirm_repair "Regenerate /boot/grub2/grub.cfg inside chroot?"; then
+      crun grub2-mkconfig -o /boot/grub2/grub.cfg
+    fi
+  elif [[ "$BOOTLOADER" == "grub" ]] && target_has grub-mkconfig; then
+    if ((MISSING_GRUB_CFG || MISSING_INITRAMFS || FORCE_REINSTALL)) && \
+       confirm_repair "Regenerate /boot/grub/grub.cfg inside chroot?"; then
+      crun grub-mkconfig -o /boot/grub/grub.cfg
+    fi
+  fi
+}
+
+repair_efibootmgr() {
+  target_has efibootmgr || { warn "efibootmgr not available in target; skipping NVRAM repair."; return 0; }
+  [[ -d "$TARGET_ROOT/sys/firmware/efi/efivars" ]] || { warn "efivars unavailable; skipping NVRAM repair."; return 0; }
+
+  log "Current NVRAM entries:"
+  crun efibootmgr -v || true
+
+  if [[ -z "$ESP_DEV" ]]; then
+    ESP_DEV=$(current_mount_source "$TARGET_ROOT/boot/efi")
+  fi
+  [[ -n "$ESP_DEV" ]] || { warn "Cannot determine ESP device for efibootmgr."; return 0; }
+  resolve_esp_disk_part "$ESP_DEV" || { warn "Could not parse disk/part from $ESP_DEV."; return 0; }
+
+  local loader='\EFI\fedora\shimx64.efi'
+  [[ -f "$TARGET_ROOT/boot/efi/EFI/fedora/shimx64.efi" ]] || loader='\EFI\fedora\grubx64.efi'
+  [[ "$BOOTLOADER" == "systemd-boot" ]] && loader='\EFI\systemd\systemd-bootx64.efi'
+
+  if confirm_repair "Ensure NVRAM boot entry 'Fedora' exists on $ESP_DISK part $ESP_PARTNUM -> $loader?"; then
+    if ! chroot "$TARGET_ROOT" efibootmgr 2>/dev/null | grep -qiE 'Fedora'; then
+      crun efibootmgr --create --disk "$ESP_DISK" --part "$ESP_PARTNUM" --label "Fedora" --loader "$loader"
+    else
+      log "NVRAM entry for Fedora already present; skipping duplicate create."
+    fi
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Main (run from live ISO; executes repairs inside chroot automatically)
+# ---------------------------------------------------------------------------
+if ((SKIP_DISCOVERY)); then
+  log "Skipping block discovery (--skip-mount); checking mounts under $TARGET_ROOT"
 else
-  warn "No update-grub or grub-mkconfig found in the target; skipped grub.cfg regeneration."
+  mount_target_system
 fi
 
-ensure_uefi_boot_entry
+ensure_chroot_vfs
+detect_target_env
+audit_boot
 
-if ((DRY_RUN)); then
-  log "Dry run complete; no changes were made."
-else
-  log "Repair completed successfully for $TARGET_ROOT."
-fi
+confirm "Proceed with backup, /boot cleanup, and automated chrooted repairs under $TARGET_ROOT?" || die "Aborted."
+
+backup_boot_efi
+prune_old_kernels_and_cleanup_boot
+repair_packages_and_bootloader
+repair_initramfs_and_entries
+repair_efibootmgr
+
+log "Automated chrooted repair pass complete. Verify 'efibootmgr -v' and '/boot/loader/entries' before rebooting."
