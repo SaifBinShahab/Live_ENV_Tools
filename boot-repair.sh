@@ -443,6 +443,20 @@ if ((IS_DEB_FAMILY || IS_FEDORA_FAMILY)); then
   fi
 fi
 
+# efibootmgr is used to check/recreate UEFI firmware boot entries. Prefer the
+# live environment's copy; otherwise use the target's copy inside the chroot
+# once pseudo-filesystems are mounted.
+EFIBOOTMGR=""; EFIBOOTMGR_IN_CHROOT=0
+if [[ $RESOLVED_MODE == efi ]]; then
+  if command -v efibootmgr >/dev/null 2>&1; then
+    EFIBOOTMGR=$(command -v efibootmgr)
+  elif EFIBOOTMGR=$(find_target_cmd efibootmgr); then
+    EFIBOOTMGR_IN_CHROOT=1
+  else
+    EFIBOOTMGR=""
+  fi
+fi
+
 # Versioned kernel/module packages installed in Debian/Ubuntu targets. Meta
 # packages (linux-image-amd64, linux-image-generic, ...) are tracked separately
 # as an upgrade fallback when old versioned packages are no longer in the repo.
@@ -530,6 +544,56 @@ detect_bootloader_id() {
   default_bootloader_id
 }
 
+# Find the preferred EFI loader on the ESP: shim first (Secure Boot), then
+# GRUB, then the removable-media fallback loader. Prints a path relative to the
+# ESP root, e.g. /EFI/fedora/shimx64.efi.
+detect_efi_loader_path() {
+  local esp_root=$1 id=${2:-$BOOTLOADER_ID} d b f pattern
+  local -a dirs=()
+  if [[ -n $id && -d $esp_root/EFI/$id ]]; then
+    dirs+=("$esp_root/EFI/$id")
+  fi
+  if [[ -d $esp_root/EFI ]]; then
+    for d in "$esp_root"/EFI/*; do
+      [[ -d $d ]] || continue
+      b=$(basename "$d")
+      [[ -n $id && $b == "$id" ]] && continue
+      [[ ${b,,} == boot ]] && continue
+      dirs+=("$d")
+    done
+  fi
+  for d in "$esp_root/EFI/BOOT" "$esp_root/EFI/boot"; do
+    [[ -d $d ]] || continue
+    dirs+=("$d")
+  done
+
+  for pattern in 'shim*.efi' 'grub*.efi' 'boot*.efi'; do
+    for d in "${dirs[@]}"; do
+      f=$(find "$d" -maxdepth 1 -type f -iname "$pattern" -print -quit 2>/dev/null || true)
+      if [[ -n $f ]]; then
+        printf '%s\n' "${f#"$esp_root"}"
+        return 0
+      fi
+    done
+  done
+  return 1
+}
+
+# Convert /EFI/fedora/shimx64.efi to the backslash form efibootmgr expects.
+to_efi_loader_path() {
+  local p=${1#/}
+  printf '\\%s\n' "$(printf '%s' "$p" | sed 's|/|\\|g')"
+}
+
+target_boot_label() {
+  local label=""
+  if [[ -r $TARGET_ROOT/etc/os-release ]]; then
+    label=$(awk -F= '$1=="NAME"{gsub(/"/, "", $2); print $2; exit}' "$TARGET_ROOT/etc/os-release")
+  fi
+  [[ -n $label ]] || label=$BOOTLOADER_ID
+  printf '%s\n' "$label"
+}
+
 if [[ $RESOLVED_MODE == efi && -n $ESP_DEV ]]; then
   if is_mountpoint "$TARGET_ROOT$ESP_MP"; then
     BOOTLOADER_ID=$(detect_bootloader_id "$TARGET_ROOT$ESP_MP")
@@ -538,6 +602,11 @@ if [[ $RESOLVED_MODE == efi && -n $ESP_DEV ]]; then
   fi
 else
   BOOTLOADER_ID=GRUB
+fi
+
+PLANNED_EFI_LOADER=""
+if [[ $RESOLVED_MODE == efi && -n $ESP_DEV ]] && is_mountpoint "$TARGET_ROOT$ESP_MP"; then
+  PLANNED_EFI_LOADER=$(detect_efi_loader_path "$TARGET_ROOT$ESP_MP" || true)
 fi
 
 # ---------------------------------------------------------------------------
@@ -788,6 +857,21 @@ if ((${#PM_SRC[@]})); then
 fi
 printf 'Ensure   : %s%s and any missing initramfs output directories\n' \
   "$TARGET_ROOT" "$GRUB_CFG_DIR"
+if [[ $RESOLVED_MODE == efi ]]; then
+  if ((NO_NVRAM)); then
+    printf 'UEFI entry : skipped (efivarfs unavailable; booted without UEFI?)\n'
+  elif [[ -z $EFIBOOTMGR ]]; then
+    printf 'UEFI entry : skipped (efibootmgr not found)\n'
+  else
+    if [[ -n $PLANNED_EFI_LOADER ]]; then
+      efi_plan_loader=$(to_efi_loader_path "$PLANNED_EFI_LOADER")
+    else
+      efi_plan_loader="\\EFI\\${BOOTLOADER_ID}\\shim/grub*.efi"
+    fi
+    printf 'UEFI entry : ensure %s exists in firmware boot entries (create only if missing)\n' \
+      "$efi_plan_loader"
+  fi
+fi
 printf 'Commands (inside chroot %s):\n' "$TARGET_ROOT"
 if ((REINSTALL)); then
   if ((FEDORA_UEFI)); then
@@ -897,6 +981,69 @@ ensure_boot_layout() {
   done
 }
 
+efibootmgr_query() {
+  if ((EFIBOOTMGR_IN_CHROOT)); then
+    env PATH="$CHROOT_PATH" chroot "$TARGET_ROOT" "$EFIBOOTMGR" "$@" 2>/dev/null
+  else
+    "$EFIBOOTMGR" "$@" 2>/dev/null
+  fi
+}
+
+run_efibootmgr() {
+  if ((EFIBOOTMGR_IN_CHROOT)); then
+    run env PATH="$CHROOT_PATH" chroot "$TARGET_ROOT" "$EFIBOOTMGR" "$@"
+  else
+    run "$EFIBOOTMGR" "$@"
+  fi
+}
+
+# Make sure firmware has a UEFI boot manager entry pointing at the installed
+# shim/GRUB loader. Needed when the firmware boot entry was lost or never
+# created (e.g. Fedora UEFI where grub2-install is intentionally skipped).
+ensure_uefi_boot_entry() {
+  local esp_root loader_path loader_win label disk pk partnum entries
+  [[ $RESOLVED_MODE == efi ]] || return 0
+  if ((NO_NVRAM)); then
+    warn "Skipping UEFI boot entry update: efivarfs is unavailable (not booted in UEFI mode?)."
+    return 0
+  fi
+  if [[ -z $EFIBOOTMGR ]]; then
+    warn "efibootmgr not found; skipping UEFI boot entry check/creation."
+    return 0
+  fi
+  if [[ -z $ESP_DEV || -z $ESP_MP ]]; then
+    warn "No EFI System Partition available; skipping UEFI boot entry creation."
+    return 0
+  fi
+
+  esp_root="$TARGET_ROOT$ESP_MP"
+  if ! loader_path=$(detect_efi_loader_path "$esp_root"); then
+    warn "No EFI loader (shim/grub) found on $ESP_MP; skipping UEFI boot entry creation."
+    return 0
+  fi
+  loader_win=$(to_efi_loader_path "$loader_path")
+
+  entries=$(efibootmgr_query -v || true)
+  if [[ -n $entries ]] && printf '%s\n' "$entries" | grep -qiF "File($loader_win)"; then
+    log "UEFI boot entry for $loader_win already exists."
+    return 0
+  fi
+
+  pk=$(lsblk -no PKNAME "$ESP_DEV" 2>/dev/null | head -n1 | tr -d '[:space:]' || true)
+  partnum=$(lsblk -no PARTN "$ESP_DEV" 2>/dev/null | head -n1 | tr -d '[:space:]' || true)
+  if [[ -z $pk || -z $partnum ]]; then
+    warn "Could not determine disk/partition number for ESP $ESP_DEV; skipping UEFI boot entry creation."
+    return 0
+  fi
+  disk=/dev/$pk
+  label=$(target_boot_label)
+
+  log "Creating UEFI boot entry '$label' -> $loader_win ($disk partition $partnum)..."
+  run_efibootmgr --create --disk "$disk" --part "$partnum" \
+    --label "$label" --loader "$loader_win" \
+    || die "Failed to create UEFI boot entry with efibootmgr."
+}
+
 for i in "${!PM_SRC[@]}"; do
   if [[ ${PM_TYPE[$i]} == efivarfs ]]; then
     if ! mount_one "${PM_SRC[$i]}" "${PM_DST[$i]}" "${PM_TYPE[$i]}" "${PM_OPTS[$i]}"; then
@@ -911,9 +1058,12 @@ done
 
 ensure_boot_layout
 
+if [[ $RESOLVED_MODE == efi && -n $ESP_DEV ]] && is_mountpoint "$TARGET_ROOT$ESP_MP"; then
+  BOOTLOADER_ID=$(detect_bootloader_id "$TARGET_ROOT$ESP_MP")
+fi
+
 if ((REINSTALL)); then
   if [[ $RESOLVED_MODE == efi ]]; then
-    BOOTLOADER_ID=$(detect_bootloader_id "$TARGET_ROOT$ESP_MP")
     INSTALL_ARGS=(--target="$GRUB_TARGET" --efi-directory="$ESP_MP" --bootloader-id="$BOOTLOADER_ID" --recheck)
     ((NO_NVRAM)) && INSTALL_ARGS+=(--no-nvram)
   else
@@ -1044,6 +1194,8 @@ if [[ -n $UPDATE_CMD ]]; then
 else
   warn "No update-grub or grub-mkconfig found in the target; skipped grub.cfg regeneration."
 fi
+
+ensure_uefi_boot_entry
 
 if ((DRY_RUN)); then
   log "Dry run complete; no changes were made."

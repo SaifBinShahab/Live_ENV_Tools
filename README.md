@@ -183,6 +183,11 @@ that use UEFI, it protects Secure Boot instead of running the normal command:
 - Otherwise it reinstalls the signed shim/GRUB packages, then regenerates the
   config.
 
+On UEFI systems, the script also checks the firmware boot entries. If there is
+no entry for the installed shim/GRUB loader, it recreates one with
+`efibootmgr`. This needs the live system to be booted in UEFI mode and
+`efibootmgr` to be available.
+
 ### Reinstall kernels and initramfs
 
 ```bash
@@ -431,6 +436,9 @@ Only use `--mode bios` if you are sure the system boots in BIOS/legacy mode.
 - Try forcing the correct mode (`--mode efi` or `--mode bios`).
 - On Fedora with Secure Boot, keep Secure Boot enabled and use the script's
   built-in package reinstall path instead of running `grub2-install` manually.
+- If the UEFI boot entry is missing, make sure the live system was booted in
+  UEFI mode and that `efibootmgr` is installed (the script uses the target's
+  copy when available).
 
 ### `--reinstall-boot` fails with package errors
 
