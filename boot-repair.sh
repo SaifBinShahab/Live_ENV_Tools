@@ -2,8 +2,9 @@
 # Diagnose and repair GRUB2 boot configuration on a mounted target system.
 # Auto-detects the EFI System Partition and a separate /boot from the target
 # fstab, mounted state, or disk layout, mounts what is missing, and reinstalls
-# GRUB2 (plus its configuration) after explicit confirmation. Built for live
-# ISO sessions.
+# GRUB2 (plus its configuration) after explicit confirmation. On Fedora-family
+# UEFI systems it reinstalls the signed shim/grub2 packages instead of running
+# grub2-install, preserving Secure Boot. Built for live ISO sessions.
 set -Eeuo pipefail
 IFS=$'\n\t'
 
@@ -28,7 +29,8 @@ Inspect the GRUB2 setup of a mounted target system, auto-detect its EFI System
 Partition and /boot partition, and optionally reinstall GRUB2.
 
 Options:
-  --reinstall          Reinstall GRUB2 and regenerate grub.cfg (asks first)
+  --reinstall          Reinstall GRUB2 and regenerate grub.cfg (asks first);
+                       Fedora UEFI uses signed package reinstall, not grub2-install
   -t, --target DIR     Target root mount point (default: $TARGET_ROOT)
   --mode MODE          Boot mode: auto, efi, or bios (default: $MODE)
   -y, --yes            Assume yes for confirmation prompts
@@ -203,6 +205,19 @@ ROOT_SRC=${ROOT_SRC%%\[*}
 
 log "Target root: $TARGET_ROOT ($ROOT_SRC)"
 
+# Target distribution, used to pick the distro-appropriate GRUB2 install method.
+TARGET_ID=""; TARGET_ID_LIKE=""
+if [[ -r $TARGET_ROOT/etc/os-release ]]; then
+  TARGET_ID=$(awk -F= '$1=="ID"{gsub(/"/, "", $2); print $2; exit}' "$TARGET_ROOT/etc/os-release")
+  TARGET_ID_LIKE=$(awk -F= '$1=="ID_LIKE"{gsub(/"/, "", $2); print $2; exit}' "$TARGET_ROOT/etc/os-release")
+fi
+IS_FEDORA_FAMILY=0
+case " ${TARGET_ID} ${TARGET_ID_LIKE} " in
+  *" fedora "*|*" rhel "*|*" centos "*|*" rocky "*|*" almalinux "*)
+    IS_FEDORA_FAMILY=1
+    ;;
+esac
+
 # ---------------------------------------------------------------------------
 # Detect a separate /boot partition
 # ---------------------------------------------------------------------------
@@ -330,6 +345,13 @@ else
   RESOLVED_MODE=$MODE
 fi
 
+# Fedora/RHEL UEFI systems must keep their signed shim/GRUB packages: running
+# grub2-install there replaces the signed loader and can break Secure Boot.
+FEDORA_UEFI=0
+if ((IS_FEDORA_FAMILY)) && [[ $RESOLVED_MODE == efi ]]; then
+  FEDORA_UEFI=1
+fi
+
 # Target architecture (matches the live ISO in normal use).
 case $(uname -m) in
   x86_64|amd64) ARCH=x86_64 ;;
@@ -370,13 +392,18 @@ if [[ $RESOLVED_MODE == bios ]]; then
 fi
 
 # GRUB tools present inside the target.
-GRUB_INSTALL=""; UPDATE_CMD=""
+GRUB_INSTALL=""; UPDATE_CMD=""; DNF_CMD=""
 if ! GRUB_INSTALL=$(find_target_cmd grub-install grub2-install); then
   GRUB_INSTALL=""
 fi
 if ! UPDATE_CMD=$(find_target_cmd update-grub); then
   if ! UPDATE_CMD=$(find_target_cmd grub-mkconfig grub2-mkconfig); then
     UPDATE_CMD=""
+  fi
+fi
+if ((FEDORA_UEFI)); then
+  if ! DNF_CMD=$(find_target_cmd dnf dnf5); then
+    DNF_CMD=""
   fi
 fi
 
@@ -495,7 +522,11 @@ fi
 if ((BOOT_NEEDS_MOUNT)); then
   ISSUES+=("Separate /boot ($BOOT_DEV) is not mounted under the target (will mount at /boot).")
 fi
-if [[ -z $GRUB_INSTALL ]]; then
+if ((FEDORA_UEFI)); then
+  if [[ -z $DNF_CMD ]]; then
+    FATALS+=("dnf (or dnf5) was not found inside $TARGET_ROOT for the Fedora UEFI signed bootloader reinstall.")
+  fi
+elif [[ -z $GRUB_INSTALL ]]; then
   FATALS+=("grub-install (or grub2-install) was not found inside $TARGET_ROOT.")
 fi
 if [[ -z $UPDATE_CMD ]]; then
@@ -521,7 +552,12 @@ if [[ -n $ESP_DEV ]]; then
     printf '  ESP         : %s (mounted at %s)\n' "$ESP_DEV" "$ESP_MP"
   fi
 fi
-if [[ -n $GRUB_INSTALL ]]; then
+if ((FEDORA_UEFI)); then
+  printf '  install mode: Fedora UEFI signed packages (grub2-install skipped)\n'
+  if [[ -n $DNF_CMD ]]; then
+    printf '  package mgr : %s\n' "$DNF_CMD"
+  fi
+elif [[ -n $GRUB_INSTALL ]]; then
   printf '  grub-install: %s\n' "$GRUB_INSTALL"
 fi
 if [[ -n $UPDATE_CMD ]]; then
@@ -610,9 +646,17 @@ if ((${#PM_SRC[@]})); then
     printf ' (%s)\n' "${PM_DESC[$i]}"
   done
 fi
-printf 'Commands (inside chroot %s):\n  ' "$TARGET_ROOT"
-printf '%q ' "$GRUB_INSTALL" "${INSTALL_ARGS[@]}"
-printf '\n'
+printf 'Commands (inside chroot %s):\n' "$TARGET_ROOT"
+if ((FEDORA_UEFI)); then
+  printf '  '
+  printf '%q ' "$DNF_CMD" reinstall -y 'shim-*' 'grub2-efi-*' 'grub2-common'
+  printf '\n'
+  printf '  (signed bootloader packages; grub2-install intentionally skipped for Secure Boot)\n'
+else
+  printf '  '
+  printf '%q ' "$GRUB_INSTALL" "${INSTALL_ARGS[@]}"
+  printf '\n'
+fi
 if [[ -n $UPDATE_CMD ]]; then
   printf '  '
   printf '%q ' "$UPDATE_CMD" "${UPDATE_ARGS[@]}"
@@ -666,8 +710,28 @@ else
   INSTALL_ARGS=(--target="$GRUB_TARGET" --recheck "$ROOT_DISK")
 fi
 
-log "Installing GRUB2 ($RESOLVED_MODE mode)..."
-if [[ $RESOLVED_MODE == efi ]]; then
+if ((FEDORA_UEFI)); then
+  log "Reinstalling signed Fedora bootloader packages (grub2-install skipped for Secure Boot)..."
+  run env PATH="$CHROOT_PATH" chroot "$TARGET_ROOT" "$DNF_CMD" \
+    reinstall -y 'shim-*' 'grub2-efi-*' 'grub2-common' \
+    || die "dnf reinstall of shim-*/grub2-efi-* packages failed."
+  # Package reinstall may restore a previously missing grub2-mkconfig.
+  if [[ -z $UPDATE_CMD ]]; then
+    if ! UPDATE_CMD=$(find_target_cmd update-grub); then
+      if ! UPDATE_CMD=$(find_target_cmd grub-mkconfig grub2-mkconfig); then
+        UPDATE_CMD=""
+      fi
+    fi
+    if [[ -n $UPDATE_CMD ]]; then
+      if [[ ${UPDATE_CMD##*/} == update-grub ]]; then
+        UPDATE_ARGS=()
+      else
+        UPDATE_ARGS=(-o "$GRUB_CFG")
+      fi
+    fi
+  fi
+elif [[ $RESOLVED_MODE == efi ]]; then
+  log "Installing GRUB2 ($RESOLVED_MODE mode)..."
   if ! run env PATH="$CHROOT_PATH" chroot "$TARGET_ROOT" "$GRUB_INSTALL" "${INSTALL_ARGS[@]}"; then
     if ((DRY_RUN)); then
       die "Unexpected failure in dry-run grub-install."
@@ -681,6 +745,7 @@ if [[ $RESOLVED_MODE == efi ]]; then
     fi
   fi
 else
+  log "Installing GRUB2 ($RESOLVED_MODE mode)..."
   run env PATH="$CHROOT_PATH" chroot "$TARGET_ROOT" "$GRUB_INSTALL" "${INSTALL_ARGS[@]}" \
     || die "grub-install failed."
 fi
