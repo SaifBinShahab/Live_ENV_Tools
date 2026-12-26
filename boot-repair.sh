@@ -4,13 +4,16 @@
 # fstab, mounted state, or disk layout, mounts what is missing, and reinstalls
 # GRUB2 (plus its configuration) after explicit confirmation. On Fedora-family
 # UEFI systems it reinstalls the signed shim/grub2 packages instead of running
-# grub2-install, preserving Secure Boot. Built for live ISO sessions.
+# grub2-install, preserving Secure Boot. With --reinstall-boot it also
+# reinstalls kernel/initramfs packages and regenerates initramfs. Built for
+# live ISO sessions.
 set -Eeuo pipefail
 IFS=$'\n\t'
 
 TARGET_ROOT="${TARGET_ROOT:-/mnt}"
 MODE=auto
 REINSTALL=0
+REINSTALL_BOOT=0
 ASSUME_YES=0
 DRY_RUN=0
 
@@ -31,6 +34,8 @@ Partition and /boot partition, and optionally reinstall GRUB2.
 Options:
   --reinstall          Reinstall GRUB2 and regenerate grub.cfg (asks first);
                        Fedora UEFI uses signed package reinstall, not grub2-install
+  --reinstall-boot     Reinstall installed kernel/initramfs packages and
+                       regenerate initramfs (alias: --reinstall-kernels)
   -t, --target DIR     Target root mount point (default: $TARGET_ROOT)
   --mode MODE          Boot mode: auto, efi, or bios (default: $MODE)
   -y, --yes            Assume yes for confirmation prompts
@@ -44,8 +49,9 @@ EOF
 
 while (($#)); do
   case $1 in
-    --reinstall)  REINSTALL=1; shift ;;
-    -t|--target)  [[ $# -ge 2 ]] || die "$1 needs an argument"; TARGET_ROOT=$2; shift 2 ;;
+    --reinstall)        REINSTALL=1; shift ;;
+    --reinstall-boot|--reinstall-kernels) REINSTALL_BOOT=1; shift ;;
+    -t|--target)        [[ $# -ge 2 ]] || die "$1 needs an argument"; TARGET_ROOT=$2; shift 2 ;;
     --mode)       [[ $# -ge 2 ]] || die "$1 needs an argument"; MODE=$2; shift 2 ;;
     -y|--yes)     ASSUME_YES=1; shift ;;
     -n|--dry-run) DRY_RUN=1; shift ;;
@@ -215,6 +221,12 @@ IS_FEDORA_FAMILY=0
 case " ${TARGET_ID} ${TARGET_ID_LIKE} " in
   *" fedora "*|*" rhel "*|*" centos "*|*" rocky "*|*" almalinux "*)
     IS_FEDORA_FAMILY=1
+    ;;
+esac
+IS_DEB_FAMILY=0
+case " ${TARGET_ID} ${TARGET_ID_LIKE} " in
+  *" debian "*|*" ubuntu "*|*" linuxmint "*|*" pop "*)
+    IS_DEB_FAMILY=1
     ;;
 esac
 
@@ -391,20 +403,71 @@ if [[ $RESOLVED_MODE == bios ]]; then
   ((${#_rdisks[@]} > 1)) && warn "Multiple disks back $DISK_SRC; using $ROOT_DISK for GRUB."
 fi
 
-# GRUB tools present inside the target.
-GRUB_INSTALL=""; UPDATE_CMD=""; DNF_CMD=""
+# GRUB and boot-file tools present inside the target.
+GRUB_INSTALL=""; GRUB2_MKCONFIG=""; UPDATE_CMD=""; DNF_CMD=""; APT_GET=""
+UPDATE_INITRAMFS=""; DRACUT_CMD=""; RPM_CMD=""
 if ! GRUB_INSTALL=$(find_target_cmd grub-install grub2-install); then
   GRUB_INSTALL=""
+fi
+if ! GRUB2_MKCONFIG=$(find_target_cmd grub2-mkconfig); then
+  GRUB2_MKCONFIG=""
 fi
 if ! UPDATE_CMD=$(find_target_cmd update-grub); then
   if ! UPDATE_CMD=$(find_target_cmd grub-mkconfig grub2-mkconfig); then
     UPDATE_CMD=""
   fi
 fi
-if ((FEDORA_UEFI)); then
+SKIP_GRUB_REINSTALL=0
+if ((FEDORA_UEFI)) && [[ -n $GRUB2_MKCONFIG ]]; then
+  SKIP_GRUB_REINSTALL=1
+fi
+if ((IS_FEDORA_FAMILY)); then
   if ! DNF_CMD=$(find_target_cmd dnf dnf5); then
     DNF_CMD=""
   fi
+  if ! RPM_CMD=$(find_target_cmd rpm); then
+    RPM_CMD=""
+  fi
+fi
+if ((IS_DEB_FAMILY)); then
+  if ! APT_GET=$(find_target_cmd apt-get); then
+    APT_GET=""
+  fi
+  if ! UPDATE_INITRAMFS=$(find_target_cmd update-initramfs); then
+    UPDATE_INITRAMFS=""
+  fi
+fi
+if ((IS_DEB_FAMILY || IS_FEDORA_FAMILY)); then
+  if ! DRACUT_CMD=$(find_target_cmd dracut); then
+    DRACUT_CMD=""
+  fi
+fi
+
+# Versioned kernel/module packages installed in Debian/Ubuntu targets. Meta
+# packages (linux-image-amd64, linux-image-generic, ...) are tracked separately
+# as an upgrade fallback when old versioned packages are no longer in the repo.
+declare -a DEB_KERNEL_PKGS=() DEB_KERNEL_META_PKGS=()
+if ((IS_DEB_FAMILY)) && [[ -r $TARGET_ROOT/var/lib/dpkg/status ]]; then
+  while IFS=$'\t' read -r pkg_kind pkg_name; do
+    [[ -n ${pkg_name:-} ]] || continue
+    case $pkg_kind in
+      kernel) DEB_KERNEL_PKGS+=("$pkg_name") ;;
+      meta)   DEB_KERNEL_META_PKGS+=("$pkg_name") ;;
+    esac
+  done < <(awk '
+    BEGIN { RS=""; FS="\n" }
+    {
+      pkg=""; st="";
+      for (i=1; i<=NF; i++) {
+        if ($i ~ /^Package: /) pkg=substr($i, 10);
+        else if ($i ~ /^Status: /) st=substr($i, 9);
+      }
+      if (st != "install ok installed") next;
+      if (pkg ~ /^linux-(image|modules-extra|modules)-([0-9]|unsigned-[0-9])/)
+        print "kernel\t" pkg;
+      else if (pkg ~ /^linux-image-/ && pkg !~ /^(linux-image-(unsigned-|signed-)?[0-9])/)
+        print "meta\t" pkg;
+    }' "$TARGET_ROOT/var/lib/dpkg/status")
 fi
 
 # Choose the grub.cfg path for direct grub-mkconfig invocations.
@@ -522,12 +585,59 @@ fi
 if ((BOOT_NEEDS_MOUNT)); then
   ISSUES+=("Separate /boot ($BOOT_DEV) is not mounted under the target (will mount at /boot).")
 fi
-if ((FEDORA_UEFI)); then
-  if [[ -z $DNF_CMD ]]; then
-    FATALS+=("dnf (or dnf5) was not found inside $TARGET_ROOT for the Fedora UEFI signed bootloader reinstall.")
+if ((!BOOT_NEEDS_MOUNT)) && [[ -d $TARGET_ROOT/boot ]]; then
+  if [[ -z $(find "$TARGET_ROOT/boot" -maxdepth 1 -type f \
+    \( -name 'vmlinuz*' -o -name 'Image*' \) -print -quit 2>/dev/null) ]]; then
+    ISSUES+=("No kernel image (vmlinuz/Image) found in /boot (use --reinstall-boot to reinstall it).")
   fi
-elif [[ -z $GRUB_INSTALL ]]; then
-  FATALS+=("grub-install (or grub2-install) was not found inside $TARGET_ROOT.")
+  if [[ -z $(find "$TARGET_ROOT/boot" -maxdepth 1 -type f \
+    \( -name 'initrd*' -o -name 'initramfs*' \) -print -quit 2>/dev/null) ]]; then
+    ISSUES+=("No initramfs/initrd image found in /boot (use --reinstall-boot to reinstall it).")
+  fi
+fi
+
+# Blocking prerequisites for the requested actions.
+if ((REINSTALL)); then
+  if ((FEDORA_UEFI)); then
+    if ((!SKIP_GRUB_REINSTALL)) && [[ -z $DNF_CMD ]]; then
+      FATALS+=("dnf (or dnf5) was not found inside $TARGET_ROOT for the Fedora UEFI signed bootloader reinstall.")
+    fi
+  elif [[ -z $GRUB_INSTALL ]]; then
+    FATALS+=("grub-install (or grub2-install) was not found inside $TARGET_ROOT.")
+  fi
+elif ((!REINSTALL_BOOT)); then
+  if ((FEDORA_UEFI)); then
+    if ((!SKIP_GRUB_REINSTALL)) && [[ -z $DNF_CMD ]]; then
+      FATALS+=("dnf (or dnf5) was not found inside $TARGET_ROOT for the Fedora UEFI signed bootloader reinstall.")
+    fi
+  elif [[ -z $GRUB_INSTALL ]]; then
+    FATALS+=("grub-install (or grub2-install) was not found inside $TARGET_ROOT.")
+  fi
+fi
+if ((REINSTALL_BOOT)); then
+  if ((IS_DEB_FAMILY)); then
+    if [[ -z $APT_GET ]]; then
+      FATALS+=("apt-get was not found inside $TARGET_ROOT for kernel/initramfs reinstall.")
+    fi
+    if [[ -z $UPDATE_INITRAMFS && -z $DRACUT_CMD ]]; then
+      FATALS+=("update-initramfs (or dracut) was not found inside $TARGET_ROOT.")
+    fi
+    if ((${#DEB_KERNEL_PKGS[@]} == 0)); then
+      FATALS+=("No installed versioned linux-image/linux-modules packages found in $TARGET_ROOT/var/lib/dpkg/status.")
+    fi
+  elif ((IS_FEDORA_FAMILY)); then
+    if [[ -z $DNF_CMD ]]; then
+      FATALS+=("dnf (or dnf5) was not found inside $TARGET_ROOT for kernel reinstall.")
+    fi
+    if [[ -z $RPM_CMD ]]; then
+      FATALS+=("rpm was not found inside $TARGET_ROOT for kernel package detection.")
+    fi
+    if [[ -z $DRACUT_CMD ]]; then
+      FATALS+=("dracut was not found inside $TARGET_ROOT for initramfs regeneration.")
+    fi
+  else
+    FATALS+=("Kernel/initramfs reinstall is not supported on target distro '${TARGET_ID:-unknown}' (supported: Debian/Ubuntu and Fedora/RHEL families).")
+  fi
 fi
 if [[ -z $UPDATE_CMD ]]; then
   ISSUES+=("No update-grub or grub-mkconfig found inside the target; grub.cfg cannot be regenerated.")
@@ -553,15 +663,28 @@ if [[ -n $ESP_DEV ]]; then
   fi
 fi
 if ((FEDORA_UEFI)); then
-  printf '  install mode: Fedora UEFI signed packages (grub2-install skipped)\n'
-  if [[ -n $DNF_CMD ]]; then
-    printf '  package mgr : %s\n' "$DNF_CMD"
+  if ((SKIP_GRUB_REINSTALL)); then
+    printf '  install mode: Fedora UEFI - grub2-mkconfig present; regenerate config only\n'
+  else
+    printf '  install mode: Fedora UEFI signed packages (grub2-install skipped)\n'
+    if [[ -n $DNF_CMD ]]; then
+      printf '  package mgr : %s\n' "$DNF_CMD"
+    fi
   fi
 elif [[ -n $GRUB_INSTALL ]]; then
   printf '  grub-install: %s\n' "$GRUB_INSTALL"
 fi
 if [[ -n $UPDATE_CMD ]]; then
   printf '  config tool : %s\n' "$UPDATE_CMD"
+fi
+if ((REINSTALL_BOOT)); then
+  if ((IS_DEB_FAMILY)); then
+    printf '  boot files  : %d kernel package(s) via %s, initramfs via %s\n' \
+      "${#DEB_KERNEL_PKGS[@]}" "${APT_GET:-none}" "${UPDATE_INITRAMFS:-${DRACUT_CMD:-none}}"
+  elif ((IS_FEDORA_FAMILY)); then
+    printf '  boot files  : kernel packages via %s, initramfs via %s\n' \
+      "${DNF_CMD:-none}" "${DRACUT_CMD:-none}"
+  fi
 fi
 
 if ((${#FATALS[@]})); then
@@ -575,17 +698,18 @@ elif ((${#FATALS[@]} == 0)); then
   printf '\nNo common GRUB2 problems detected.\n'
 fi
 
-if ((!REINSTALL)); then
+if ((!REINSTALL && !REINSTALL_BOOT)); then
   if ((${#FATALS[@]})); then
-    printf '\nResolve the blocking problems above before reinstalling GRUB2.\n'
+    printf '\nResolve the blocking problems above before running repairs.\n'
     exit 1
   fi
-  printf '\nRun "%s --reinstall" to reinstall GRUB2 and regenerate its configuration.\n' "$(basename "$0")"
+  printf '\nRun "%s --reinstall" to reinstall GRUB2.\n' "$(basename "$0")"
+  printf 'Run "%s --reinstall-boot" to reinstall kernels/initramfs and regenerate grub.cfg.\n' "$(basename "$0")"
   exit 0
 fi
 
 if ((${#FATALS[@]})); then
-  die "Blocking problems must be fixed before --reinstall can run."
+  die "Blocking problems must be fixed before repairs can run."
 fi
 
 # ---------------------------------------------------------------------------
@@ -647,15 +771,45 @@ if ((${#PM_SRC[@]})); then
   done
 fi
 printf 'Commands (inside chroot %s):\n' "$TARGET_ROOT"
-if ((FEDORA_UEFI)); then
-  printf '  '
-  printf '%q ' "$DNF_CMD" reinstall -y 'shim-*' 'grub2-efi-*' 'grub2-common'
-  printf '\n'
-  printf '  (signed bootloader packages; grub2-install intentionally skipped for Secure Boot)\n'
-else
-  printf '  '
-  printf '%q ' "$GRUB_INSTALL" "${INSTALL_ARGS[@]}"
-  printf '\n'
+if ((REINSTALL)); then
+  if ((FEDORA_UEFI)); then
+    if ((SKIP_GRUB_REINSTALL)); then
+      printf '  (grub2-mkconfig is installed; skipping signed package reinstall, regenerating config only)\n'
+    else
+      printf '  '
+      printf '%q ' "$DNF_CMD" reinstall -y 'shim-*' 'grub2-efi-*' 'grub2-common'
+      printf '\n'
+      printf '  (signed bootloader packages; grub2-install intentionally skipped for Secure Boot)\n'
+      printf '  (falls back to dnf upgrade if reinstall reports package not found)\n'
+    fi
+  else
+    printf '  '
+    printf '%q ' "$GRUB_INSTALL" "${INSTALL_ARGS[@]}"
+    printf '\n'
+  fi
+fi
+if ((REINSTALL_BOOT)); then
+  if ((IS_DEB_FAMILY)); then
+    printf '  '
+    printf '%q ' "$APT_GET" install --reinstall -y --no-install-recommends "${DEB_KERNEL_PKGS[@]}"
+    printf '\n'
+    printf '  (falls back to upgrading the kernel packages if reinstall reports package not found)\n'
+    if [[ -n $UPDATE_INITRAMFS ]]; then
+      printf '  '
+      printf '%q ' "$UPDATE_INITRAMFS" -c -k all
+      printf '\n'
+    else
+      printf '  '
+      printf '%q ' "$DRACUT_CMD" --force --regenerate-all
+      printf '\n'
+    fi
+  elif ((IS_FEDORA_FAMILY)); then
+    printf '  %s reinstall -y <installed kernel packages>\n' "$DNF_CMD"
+    printf '  (falls back to dnf upgrade if reinstall reports package not found)\n'
+    printf '  '
+    printf '%q ' "$DRACUT_CMD" --force --regenerate-all
+    printf '\n'
+  fi
 fi
 if [[ -n $UPDATE_CMD ]]; then
   printf '  '
@@ -702,52 +856,130 @@ for i in "${!PM_SRC[@]}"; do
   fi
 done
 
-if [[ $RESOLVED_MODE == efi ]]; then
-  BOOTLOADER_ID=$(detect_bootloader_id "$TARGET_ROOT$ESP_MP")
-  INSTALL_ARGS=(--target="$GRUB_TARGET" --efi-directory="$ESP_MP" --bootloader-id="$BOOTLOADER_ID" --recheck)
-  ((NO_NVRAM)) && INSTALL_ARGS+=(--no-nvram)
-else
-  INSTALL_ARGS=(--target="$GRUB_TARGET" --recheck "$ROOT_DISK")
+if ((REINSTALL)); then
+  if [[ $RESOLVED_MODE == efi ]]; then
+    BOOTLOADER_ID=$(detect_bootloader_id "$TARGET_ROOT$ESP_MP")
+    INSTALL_ARGS=(--target="$GRUB_TARGET" --efi-directory="$ESP_MP" --bootloader-id="$BOOTLOADER_ID" --recheck)
+    ((NO_NVRAM)) && INSTALL_ARGS+=(--no-nvram)
+  else
+    INSTALL_ARGS=(--target="$GRUB_TARGET" --recheck "$ROOT_DISK")
+  fi
 fi
 
-if ((FEDORA_UEFI)); then
-  log "Reinstalling signed Fedora bootloader packages (grub2-install skipped for Secure Boot)..."
-  run env PATH="$CHROOT_PATH" chroot "$TARGET_ROOT" "$DNF_CMD" \
-    reinstall -y 'shim-*' 'grub2-efi-*' 'grub2-common' \
-    || die "dnf reinstall of shim-*/grub2-efi-* packages failed."
-  # Package reinstall may restore a previously missing grub2-mkconfig.
-  if [[ -z $UPDATE_CMD ]]; then
-    if ! UPDATE_CMD=$(find_target_cmd update-grub); then
-      if ! UPDATE_CMD=$(find_target_cmd grub-mkconfig grub2-mkconfig); then
-        UPDATE_CMD=""
-      fi
-    fi
-    if [[ -n $UPDATE_CMD ]]; then
-      if [[ ${UPDATE_CMD##*/} == update-grub ]]; then
-        UPDATE_ARGS=()
-      else
-        UPDATE_ARGS=(-o "$GRUB_CFG")
-      fi
-    fi
-  fi
-elif [[ $RESOLVED_MODE == efi ]]; then
-  log "Installing GRUB2 ($RESOLVED_MODE mode)..."
-  if ! run env PATH="$CHROOT_PATH" chroot "$TARGET_ROOT" "$GRUB_INSTALL" "${INSTALL_ARGS[@]}"; then
-    if ((DRY_RUN)); then
-      die "Unexpected failure in dry-run grub-install."
-    fi
-    if [[ " ${INSTALL_ARGS[*]} " != *" --no-nvram "* ]]; then
-      warn "grub-install failed; retrying without NVRAM update (--no-nvram)."
-      run env PATH="$CHROOT_PATH" chroot "$TARGET_ROOT" "$GRUB_INSTALL" "${INSTALL_ARGS[@]}" --no-nvram \
-        || die "grub-install failed."
+if ((REINSTALL)); then
+  if ((FEDORA_UEFI)); then
+    if ((SKIP_GRUB_REINSTALL)); then
+      log "grub2-mkconfig is installed; skipping signed bootloader package reinstall and regenerating config only."
     else
-      die "grub-install failed."
+      log "Reinstalling signed Fedora bootloader packages (grub2-install skipped for Secure Boot)..."
+      if ! run env PATH="$CHROOT_PATH" chroot "$TARGET_ROOT" "$DNF_CMD" \
+        reinstall -y 'shim-*' 'grub2-efi-*' 'grub2-common'; then
+        if ((DRY_RUN)); then
+          die "Unexpected failure in dry-run dnf reinstall."
+        fi
+        warn "dnf reinstall failed (packages may not be available); trying dnf upgrade instead."
+        run env PATH="$CHROOT_PATH" chroot "$TARGET_ROOT" "$DNF_CMD" \
+          upgrade -y 'shim-*' 'grub2-efi-*' 'grub2-common' \
+          || die "dnf reinstall/upgrade of shim-*/grub2-efi-* packages failed."
+      fi
+      # Package reinstall may restore a previously missing grub2-mkconfig.
+      if [[ -z $UPDATE_CMD ]]; then
+        if ! UPDATE_CMD=$(find_target_cmd update-grub); then
+          if ! UPDATE_CMD=$(find_target_cmd grub-mkconfig grub2-mkconfig); then
+            UPDATE_CMD=""
+          fi
+        fi
+        if [[ -n $UPDATE_CMD ]]; then
+          if [[ ${UPDATE_CMD##*/} == update-grub ]]; then
+            UPDATE_ARGS=()
+          else
+            UPDATE_ARGS=(-o "$GRUB_CFG")
+          fi
+        fi
+      fi
     fi
+  elif [[ $RESOLVED_MODE == efi ]]; then
+    log "Installing GRUB2 ($RESOLVED_MODE mode)..."
+    if ! run env PATH="$CHROOT_PATH" chroot "$TARGET_ROOT" "$GRUB_INSTALL" "${INSTALL_ARGS[@]}"; then
+      if ((DRY_RUN)); then
+        die "Unexpected failure in dry-run grub-install."
+      fi
+      if [[ " ${INSTALL_ARGS[*]} " != *" --no-nvram "* ]]; then
+        warn "grub-install failed; retrying without NVRAM update (--no-nvram)."
+        run env PATH="$CHROOT_PATH" chroot "$TARGET_ROOT" "$GRUB_INSTALL" "${INSTALL_ARGS[@]}" --no-nvram \
+          || die "grub-install failed."
+      else
+        die "grub-install failed."
+      fi
+    fi
+  else
+    log "Installing GRUB2 ($RESOLVED_MODE mode)..."
+    run env PATH="$CHROOT_PATH" chroot "$TARGET_ROOT" "$GRUB_INSTALL" "${INSTALL_ARGS[@]}" \
+      || die "grub-install failed."
   fi
-else
-  log "Installing GRUB2 ($RESOLVED_MODE mode)..."
-  run env PATH="$CHROOT_PATH" chroot "$TARGET_ROOT" "$GRUB_INSTALL" "${INSTALL_ARGS[@]}" \
-    || die "grub-install failed."
+fi
+
+if ((REINSTALL_BOOT)); then
+  if ((IS_DEB_FAMILY)); then
+    log "Reinstalling kernel packages: $(IFS=' '; printf '%s' "${DEB_KERNEL_PKGS[*]}")"
+    if ! run env PATH="$CHROOT_PATH" DEBIAN_FRONTEND=noninteractive chroot "$TARGET_ROOT" "$APT_GET" \
+      install --reinstall -y --no-install-recommends "${DEB_KERNEL_PKGS[@]}"; then
+      if ((DRY_RUN)); then
+        die "Unexpected failure in dry-run apt-get reinstall."
+      fi
+      warn "apt-get reinstall failed (package may not be available); trying upgrade instead."
+      if ((${#DEB_KERNEL_META_PKGS[@]})); then
+        log "Upgrading kernel meta packages: $(IFS=' '; printf '%s' "${DEB_KERNEL_META_PKGS[*]}")"
+        run env PATH="$CHROOT_PATH" DEBIAN_FRONTEND=noninteractive chroot "$TARGET_ROOT" "$APT_GET" \
+          install -y --no-install-recommends "${DEB_KERNEL_META_PKGS[@]}" \
+          || die "apt-get reinstall/upgrade of kernel packages failed."
+      else
+        run env PATH="$CHROOT_PATH" DEBIAN_FRONTEND=noninteractive chroot "$TARGET_ROOT" "$APT_GET" \
+          install --only-upgrade -y --no-install-recommends "${DEB_KERNEL_PKGS[@]}" \
+          || die "apt-get reinstall/upgrade of kernel packages failed."
+      fi
+    fi
+    if [[ -n $UPDATE_INITRAMFS ]]; then
+      log "Regenerating initramfs with update-initramfs..."
+      if ! run env PATH="$CHROOT_PATH" chroot "$TARGET_ROOT" "$UPDATE_INITRAMFS" -c -k all; then
+        if ((DRY_RUN)); then
+          die "Unexpected failure in dry-run update-initramfs."
+        fi
+        warn "update-initramfs -c -k all failed; retrying with -u -k all."
+        run env PATH="$CHROOT_PATH" chroot "$TARGET_ROOT" "$UPDATE_INITRAMFS" -u -k all \
+          || die "update-initramfs failed."
+      fi
+    else
+      log "Regenerating initramfs with dracut..."
+      run env PATH="$CHROOT_PATH" chroot "$TARGET_ROOT" "$DRACUT_CMD" --force --regenerate-all \
+        || die "dracut failed."
+    fi
+  elif ((IS_FEDORA_FAMILY)); then
+    if ((DRY_RUN)); then
+      log "Reinstalling installed kernel packages..."
+      printf '[dry-run] %q reinstall -y <installed kernel packages> (in chroot %s)\n' "$DNF_CMD" "$TARGET_ROOT"
+    else
+      declare -a fedora_kpgs=()
+      mapfile -t fedora_kpgs < <(env PATH="$CHROOT_PATH" chroot "$TARGET_ROOT" "$RPM_CMD" \
+        -qa --qf '%{NAME}\n' 2>/dev/null \
+        | awk '/^kernel-(core|modules-core|modules-extra|modules)$/ && !seen[$0]++')
+      if ((${#fedora_kpgs[@]} == 0)); then
+        die "No installed kernel-core/kernel-modules packages found inside $TARGET_ROOT."
+      fi
+      log "Reinstalling kernel packages: $(IFS=' '; printf '%s' "${fedora_kpgs[*]}")"
+      if ! run env PATH="$CHROOT_PATH" chroot "$TARGET_ROOT" "$DNF_CMD" reinstall -y "${fedora_kpgs[@]}"; then
+        if ((DRY_RUN)); then
+          die "Unexpected failure in dry-run dnf reinstall."
+        fi
+        warn "dnf reinstall failed (packages may not be available); trying dnf upgrade instead."
+        run env PATH="$CHROOT_PATH" chroot "$TARGET_ROOT" "$DNF_CMD" upgrade -y "${fedora_kpgs[@]}" \
+          || die "dnf reinstall/upgrade of kernel packages failed."
+      fi
+    fi
+    log "Regenerating initramfs with dracut..."
+    run env PATH="$CHROOT_PATH" chroot "$TARGET_ROOT" "$DRACUT_CMD" --force --regenerate-all \
+      || die "dracut failed."
+  fi
 fi
 
 if [[ -n $UPDATE_CMD ]]; then
@@ -761,5 +993,5 @@ fi
 if ((DRY_RUN)); then
   log "Dry run complete; no changes were made."
 else
-  log "GRUB2 reinstalled successfully for $TARGET_ROOT."
+  log "Repair completed successfully for $TARGET_ROOT."
 fi
