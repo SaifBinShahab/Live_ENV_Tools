@@ -523,3 +523,9 @@ sudo ./boot-repair.sh --reinstall --reinstall-boot --dry-run
 sudo umount -R /mnt
 sudo reboot
 ```
+
+---
+
+## License
+
+This project is licensed under the MIT License. See [LICENSE](LICENSE).
