@@ -470,12 +470,25 @@ if ((IS_DEB_FAMILY)) && [[ -r $TARGET_ROOT/var/lib/dpkg/status ]]; then
     }' "$TARGET_ROOT/var/lib/dpkg/status")
 fi
 
-# Choose the grub.cfg path for direct grub-mkconfig invocations.
-if [[ -d $TARGET_ROOT/boot/grub2 && ! -d $TARGET_ROOT/boot/grub ]]; then
-  GRUB_CFG=/boot/grub2/grub.cfg
-else
-  GRUB_CFG=/boot/grub/grub.cfg
-fi
+# Choose the grub.cfg path for direct grub-mkconfig invocations. Base this on
+# the target's config tool/distro rather than only on directories that happen
+# to exist now: a separate /boot mounted later can hide or replace them.
+case ${UPDATE_CMD##*/} in
+  grub2-mkconfig)            GRUB_CFG=/boot/grub2/grub.cfg ;;
+  grub-mkconfig|update-grub) GRUB_CFG=/boot/grub/grub.cfg ;;
+  *)
+    if ((IS_FEDORA_FAMILY)); then
+      GRUB_CFG=/boot/grub2/grub.cfg
+    elif ((IS_DEB_FAMILY)); then
+      GRUB_CFG=/boot/grub/grub.cfg
+    elif [[ -d $TARGET_ROOT/boot/grub2 && ! -d $TARGET_ROOT/boot/grub ]]; then
+      GRUB_CFG=/boot/grub2/grub.cfg
+    else
+      GRUB_CFG=/boot/grub/grub.cfg
+    fi
+    ;;
+esac
+GRUB_CFG_DIR=${GRUB_CFG%/*}
 if [[ -n $UPDATE_CMD ]]; then
   if [[ ${UPDATE_CMD##*/} == update-grub ]]; then
     UPDATE_ARGS=()
@@ -646,6 +659,9 @@ if ((!BOOT_NEEDS_MOUNT)); then
   if [[ ! -s $TARGET_ROOT/boot/grub/grub.cfg && ! -s $TARGET_ROOT/boot/grub2/grub.cfg ]]; then
     ISSUES+=("GRUB configuration file not found or empty under /boot.")
   fi
+  if [[ ! -d $TARGET_ROOT$GRUB_CFG_DIR ]]; then
+    ISSUES+=("GRUB configuration directory $GRUB_CFG_DIR is missing (will create it before regenerating grub.cfg).")
+  fi
 fi
 
 printf '\n== GRUB2 diagnostics ==\n'
@@ -770,6 +786,8 @@ if ((${#PM_SRC[@]})); then
     printf ' (%s)\n' "${PM_DESC[$i]}"
   done
 fi
+printf 'Ensure   : %s%s and any missing initramfs output directories\n' \
+  "$TARGET_ROOT" "$GRUB_CFG_DIR"
 printf 'Commands (inside chroot %s):\n' "$TARGET_ROOT"
 if ((REINSTALL)); then
   if ((FEDORA_UEFI)); then
@@ -844,6 +862,41 @@ mount_one() {
   MOUNTED_BY_US+=("$dst")
 }
 
+# Recreate directories under /boot that package/tool reinstall expects. A
+# separate /boot mounted above may be missing them (e.g. after /boot was
+# recreated), causing dracut to fail writing its output, grub2-editenv to fail
+# resolving /boot/grub2, and grub2-mkconfig to fail creating grub.cfg.new.
+ensure_boot_layout() {
+  local mid="" root kver
+  run mkdir -p "$TARGET_ROOT/boot" "$TARGET_ROOT$GRUB_CFG_DIR"
+  if [[ $RESOLVED_MODE == efi && -n $ESP_MP ]]; then
+    run mkdir -p "$TARGET_ROOT$ESP_MP/EFI/Linux"
+  fi
+
+  if [[ -s $TARGET_ROOT/etc/machine-id ]]; then
+    IFS= read -r mid < "$TARGET_ROOT/etc/machine-id" || mid=""
+  fi
+  mid=${mid//[[:space:]]/}
+  [[ -n $mid && $mid != uninitialized ]] || mid=Default
+
+  local -a layout_roots=("$TARGET_ROOT/boot")
+  if [[ -n $ESP_MP && $ESP_MP != /boot ]]; then
+    layout_roots+=("$TARGET_ROOT$ESP_MP")
+  fi
+  if [[ $RESOLVED_MODE == efi && $ESP_MP != /efi && -d $TARGET_ROOT/efi ]]; then
+    layout_roots+=("$TARGET_ROOT/efi")
+  fi
+
+  for root in "${layout_roots[@]}"; do
+    [[ -d $root/loader/entries ]] || continue
+    run mkdir -p "$root/$mid"
+    for kver in "$TARGET_ROOT"/lib/modules/*; do
+      [[ -d $kver ]] || continue
+      run mkdir -p "$root/$mid/${kver##*/}"
+    done
+  done
+}
+
 for i in "${!PM_SRC[@]}"; do
   if [[ ${PM_TYPE[$i]} == efivarfs ]]; then
     if ! mount_one "${PM_SRC[$i]}" "${PM_DST[$i]}" "${PM_TYPE[$i]}" "${PM_OPTS[$i]}"; then
@@ -855,6 +908,8 @@ for i in "${!PM_SRC[@]}"; do
       || die "Failed to mount ${PM_SRC[$i]} at ${PM_DST[$i]}."
   fi
 done
+
+ensure_boot_layout
 
 if ((REINSTALL)); then
   if [[ $RESOLVED_MODE == efi ]]; then
